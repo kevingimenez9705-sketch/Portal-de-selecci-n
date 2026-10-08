@@ -57,8 +57,15 @@ async function updateField(id, field, val) {
             : 'Vas a cargar la fecha de ingreso: esto cierra automáticamente la búsqueda (Estado: Cerrada) y, al no ser admin, vos mismo/a vas a dejar de poder editarla después. ¿Confirmás?';
         if (!(await confirmar(msg))) { refreshView(); return; }
     }
-    const update = { [field]: val };
+    // Borrar la fecha de ingreso: la búsqueda se había cerrado sola al cargarla, así que vuelve a Proceso.
+    const b = busquedas.find(x => x.id === id);
+    const reabreAlBorrarIngreso = field === 'ingreso' && !val && b && (b.status === 'Cerrada' || b.status === 'Finalizada');
+    if (reabreAlBorrarIngreso && !(await confirmar('Vas a borrar la fecha de ingreso: la búsqueda vuelve a Estado "Proceso". ¿Confirmás?'))) { refreshView(); return; }
+    // Un input de fecha vacío llega como '': Postgres no lo acepta en una columna date, hay que mandar null.
+    const esFecha = ['ingreso', 'fecha_baja', 'decision_sector', 'enviado_sector'].includes(field);
+    const update = { [field]: esFecha && !val ? null : val };
     if (field === 'ingreso' && val) update.status = 'Cerrada';
+    if (reabreAlBorrarIngreso) update.status = 'Proceso';
     const { data, error } = await sb.from('busquedas').update(update).eq('id', id).select();
     if (error) { toast('Error al guardar: ' + (error.message || error.code), true); return; }
     if (!data || data.length === 0) { toast('No se guardó (revisar policy UPDATE en busquedas)', true); return; }
