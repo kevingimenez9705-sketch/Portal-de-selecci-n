@@ -87,6 +87,7 @@ function aplicarVisibilidadPanelGeneral() {
     document.getElementById('nav-informe')?.classList.toggle('hidden', vistaAislada && !esSoledad);
     // La base de postulantes (DNI, CUIL, celular, domicilio) se descarga solo como admin.
     document.getElementById('informe-base-card')?.classList.toggle('hidden', !esAdmin);
+    document.getElementById('fichas-descargar-base')?.classList.toggle('hidden', !esAdmin);
 }
 
 // ══════════════════════════════════════════════

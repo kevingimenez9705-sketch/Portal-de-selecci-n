@@ -166,7 +166,7 @@ async function fetchTablaPaginada(tabla, select) {
     return out;
 }
 
-async function descargarBasePostulantesCSV() {
+async function descargarBasePostulantesCSV(categoria) {
     if (!isAdmin()) { toast('Solo administradores pueden descargar la base', true); return; }
     toast('Descargando base de postulantes…');
     let cands, busq;
@@ -181,7 +181,8 @@ async function descargarBasePostulantesCSV() {
         return;
     }
     const porId = new Map(busq.map(b => [b.id, b]));
-    const catFiltro = document.getElementById('base-categoria-filter')?.value || '';
+    // Desde la pestaña Choferes se pasa la categoría; desde Informe sale del desplegable.
+    const catFiltro = categoria || document.getElementById('base-categoria-filter')?.value || '';
     const filas = cands.filter(c => {
         if (!catFiltro) return true;
         const b = porId.get(c.busqueda_id);
