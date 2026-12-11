@@ -247,6 +247,22 @@
                     <button class="btn-primary" onclick="descargarInformeCSV()"><i class="fas fa-download"></i> Descargar CSV</button>
                 </div>
             </div>
+            <div id="informe-base-card" class="chart-card full hidden" style="border-color:var(--accent);display:flex;gap:16px;align-items:center;justify-content:space-between;flex-wrap:wrap">
+                <div>
+                    <div class="chart-card-title" style="margin:0;padding:0;border:none"><i class="fas fa-database"></i> Descargar la base de postulantes</div>
+                    <p style="font-size:12px;color:var(--muted);margin-top:6px;max-width:560px">
+                        Una fila por postulante (Staff y Choferes/Ayudantes, también los sin búsqueda asignada) con todos sus datos y la búsqueda a la que pertenece. Solo administradores: incluye datos personales.
+                    </p>
+                </div>
+                <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+                    <select class="form-input" id="base-categoria-filter" style="max-width:220px">
+                        <option value="">Todas las categorías</option>
+                        <option value="general">Staff</option>
+                        <option value="choferes">Choferes y Ayudantes</option>
+                    </select>
+                    <button class="btn-primary" onclick="descargarBasePostulantesCSV()"><i class="fas fa-download"></i> Descargar base</button>
+                </div>
+            </div>
             <div id="informe-content"></div>
         </div>
     </main>

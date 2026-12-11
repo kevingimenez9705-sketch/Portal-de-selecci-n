@@ -85,6 +85,8 @@ function aplicarVisibilidadPanelGeneral() {
     // Informe (resumen + descarga CSV de todas las búsquedas) no es solo-admin,
     // pero también se abre para Soledad en su vista aislada.
     document.getElementById('nav-informe')?.classList.toggle('hidden', vistaAislada && !esSoledad);
+    // La base de postulantes (DNI, CUIL, celular, domicilio) se descarga solo como admin.
+    document.getElementById('informe-base-card')?.classList.toggle('hidden', !esAdmin);
 }
 
 // ══════════════════════════════════════════════
