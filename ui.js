@@ -151,6 +151,70 @@ async function descargarInformeCSV() {
     toast('Informe descargado ✓');
 }
 
+// ── BASE DE POSTULANTES (solo admin) ──
+// Baja la tabla candidatos completa directo de Supabase (paginada: máx. 1000 filas por
+// pedido) y le suma los datos de la búsqueda. Las columnas del postulante salen de los
+// datos, así una columna nueva en la tabla aparece sola en el CSV.
+async function fetchTablaPaginada(tabla, select) {
+    const out = [];
+    for (let from = 0; ; from += 1000) {
+        const { data, error } = await conTimeout(sb.from(tabla).select(select).order('id').range(from, from + 999));
+        if (error) throw error;
+        out.push(...(data || []));
+        if (!data || data.length < 1000) break;
+    }
+    return out;
+}
+
+async function descargarBasePostulantesCSV(categoria) {
+    if (!isAdmin()) { toast('Solo administradores pueden descargar la base', true); return; }
+    toast('Descargando base de postulantes…');
+    let cands, busq;
+    try {
+        [cands, busq] = await Promise.all([
+            fetchTablaPaginada('candidatos', '*'),
+            fetchTablaPaginada('busquedas', 'id, numero, puesto, categoria, selector, status, depto')
+        ]);
+    } catch (error) {
+        console.error('Error descargando base:', error);
+        toast('Error al descargar la base: ' + mensajeError(error), true);
+        return;
+    }
+    const porId = new Map(busq.map(b => [b.id, b]));
+    // Desde la pestaña Choferes se pasa la categoría; desde Informe sale del desplegable.
+    const catFiltro = categoria || document.getElementById('base-categoria-filter')?.value || '';
+    const filas = cands.filter(c => {
+        if (!catFiltro) return true;
+        const b = porId.get(c.busqueda_id);
+        // Sin búsqueda asignada: se usa la categoría propia del postulante si la tiene.
+        const cat = b ? catOf(b) : (c.categoria === 'choferes' ? 'choferes' : 'general');
+        return cat === catFiltro;
+    });
+    if (!filas.length) { toast('No hay postulantes para exportar', true); return; }
+    const camposCand = [...new Set(filas.flatMap(c => Object.keys(c)))]
+        .filter(k => k !== 'busqueda_id' && (typeof filas.find(c => c[k] != null)?.[k] !== 'object'));
+    const headers = ['Búsqueda','Puesto búsqueda','Categoría','Selector búsqueda','Estado búsqueda','Departamento', ...camposCand];
+    const rows = filas.map(c => {
+        const b = porId.get(c.busqueda_id);
+        return [
+            b?.numero || 'Sin asignar', b?.puesto || '', b ? (catOf(b) === 'choferes' ? 'Choferes y Ayudantes' : 'Staff') : '',
+            b?.selector || '', b?.status || '', b?.depto || '',
+            ...camposCand.map(k => c[k])
+        ];
+    });
+    const csv = [headers, ...rows].map(r => r.map(csvEscape).join(';')).join('\r\n');
+    const blob = new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `base_postulantes${catFiltro ? '_' + catFiltro : ''}_${today()}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    toast(`Base descargada ✓ (${filas.length} postulantes)`);
+}
+
 function showView(v, btn) {
     // Si el destino queda bloqueado, cae a Pipeline en vez de dejar la pantalla
     // en blanco (initDashboard ya no renderiza Pipeline "por las dudas" antes
