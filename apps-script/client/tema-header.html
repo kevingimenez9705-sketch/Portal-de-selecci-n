@@ -1,0 +1,77 @@
+    <!-- ══ Encabezado (diseño Cazatalentos, solo versión Apps Script) ══ -->
+    <header class="cz-top">
+        <div class="cz-brand">
+            <div class="cz-logo"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 3.6-7 8-7s8 3 8 7"/></svg></div>
+            <div>
+                <div class="cz-brand-name">CAZATALENTOS</div>
+                <div class="cz-brand-sub">SELECCIÓN DE STAFF</div>
+            </div>
+        </div>
+        <div class="cz-top-right">
+            <span class="cz-top-user"><strong id="topnav-nombre">—</strong> · <span id="topnav-rol">—</span></span>
+            <button class="cz-top-pill hidden" id="salir-vista-aislada" onclick="salirVistaAislada()">Volver</button>
+            <button class="cz-top-pill" onclick="recargarDatos()" title="Volver a traer los datos de la planilla">Actualizar</button>
+            <button class="cz-top-pill" onclick="showView('pipeline', document.getElementById('nav-pipeline'))">Pipeline de búsquedas</button>
+        </div>
+    </header>
+
+    <main class="main cz-main">
+        <div class="cz-bar">
+            <div class="cz-title">
+                <div class="cz-kicker" id="main-sub">Selección de Personal</div>
+                <div class="cz-h1" id="main-title">Pipeline de búsquedas</div>
+            </div>
+            <div class="cz-tabs">
+                <button class="inline-nav-btn active" id="nav-pipeline" onclick="showView('pipeline',this)">Pipeline</button>
+                <button class="inline-nav-btn" id="nav-choferes" onclick="showView('choferes',this)">Choferes y Ayudantes</button>
+                <button class="inline-nav-btn" id="nav-stats" onclick="showView('stats',this)">Estadísticas</button>
+                <button class="inline-nav-btn" id="nav-charts" onclick="showView('charts',this)">Gráficos</button>
+                <button class="inline-nav-btn" id="nav-analisis" onclick="showView('analisis',this)">Análisis por selector</button>
+                <button class="inline-nav-btn" id="nav-informe" onclick="showView('informe',this)">Informe</button>
+            </div>
+            <label class="cz-search">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+                <input id="f-search" placeholder="Buscar N°, puesto, dirección o selector" oninput="applyFiltersDebounced()" autocomplete="off">
+                <kbd>/</kbd>
+            </label>
+            <div class="cz-user-pick">
+                <span class="cz-av" id="cz-user-av">EQ</span>
+                <select id="cz-user" onchange="czElegirUsuario(this.value)" title="¿Quién sos? Se usa para 'Mis búsquedas'"></select>
+            </div>
+            <button class="cz-new" onclick="openModal()"><span>+</span> Nueva búsqueda</button>
+        </div>
+
+        <!-- KPIs (render.js: renderKPIs, reemplazado en tema.js) -->
+        <div class="cz-kpis" id="kpi-row"></div>
+
+        <div class="cz-filters">
+            <div class="selector-chips cz-chips" id="selector-chips"></div>
+            <div class="cz-seg" id="cz-tipo-seg">
+                <button class="on" data-v="" onclick="czTipo('')">Staff y Fábrica</button>
+                <button data-v="Staff" onclick="czTipo('Staff')">Staff</button>
+                <button data-v="Fábrica" onclick="czTipo('Fábrica')">Fábrica</button>
+            </div>
+            <select class="cz-select" id="f-depto" onchange="applyFilters()"><option value="">Todas las direcciones</option></select>
+            <details class="cz-more">
+                <summary>Más filtros</summary>
+                <div class="cz-more-box">
+                    <select class="hidden" id="f-tipo" onchange="applyFilters()">
+                        <option value="">Fábrica y Staff</option><option value="Fábrica">Fábrica</option><option value="Staff">Staff</option>
+                    </select>
+                    <select class="cz-select" id="f-status" onchange="applyFilters()">
+                        <option value="">Todos los estados</option>
+                        <option>Proceso</option><option>Cerrada</option><option>Pausada</option><option>Finalizada</option><option>Sustituida</option>
+                    </select>
+                    <select class="cz-select" id="f-reabierta" onchange="applyFilters()">
+                        <option value="">Reabiertas: todas</option><option value="si">Solo reabiertas</option><option value="no">Sin reabrir</option>
+                    </select>
+                    <select class="cz-select" id="f-alerta72" onchange="applyFilters()">
+                        <option value="">Alertas 72hs: todas</option><option value="si">Solo con alerta 72hs</option>
+                    </select>
+                    <select class="cz-select hidden" id="f-chofer-resultado" onchange="applyFilters()">
+                        <option value="">Postulantes: todos</option><option value="Pendiente">Pendiente</option><option value="Para ingresar">Para ingresar</option><option value="No apto">No apto</option>
+                    </select>
+                </div>
+            </details>
+        </div>
+

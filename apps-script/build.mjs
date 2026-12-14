@@ -40,6 +40,10 @@ function adaptJs(name, code) {
             '// Apps Script: el cliente "sb" habla con Db.gs (Google Sheets) vía google.script.run.\nconst sb = window.gsClient;',
             'bloque de conexión a Supabase en data.js');
     }
+    if (name === 'render.js') {
+        // Pipeline: de a 50 búsquedas (el resto con "Mostrar más") para que no se tilde.
+        code = replaceOnce(code, 'const PIPELINE_PAGINA = 25;', 'const PIPELINE_PAGINA = 50;', 'PIPELINE_PAGINA');
+    }
     if (name === 'core.js') {
         // Cada página es una llamada a google.script.run: páginas más grandes = menos viajes.
         code = code.replace(/const CARGA_PAGINA\s*=\s*100;/, 'const CARGA_PAGINA      = 500;');
@@ -88,7 +92,8 @@ writeFileSync(join(SRC, 'Codigo.gs'),
 
 // ── JS: todo en App.html ──
 const app = [wrapScript(readFileSync(join(HERE, 'client', 'gs-client.js'), 'utf8'))]
-    .concat(JS.map(([file]) => wrapScript(adaptJs(file, read(file)))));
+    .concat(JS.map(([file]) => wrapScript(adaptJs(file, read(file)))))
+    .concat([wrapScript(readFileSync(join(HERE, 'client', 'tema.js'), 'utf8'))]);
 writeFileSync(join(SRC, 'App.html'), app.join('\n'));
 
 // ── Diálogo de importación ──
@@ -99,7 +104,11 @@ let html = read('index.html');
 if (html.includes('<?')) throw new Error('build: index.html contiene "<?" (choca con los scriptlets de Apps Script)');
 html = html.replace(/\s*<link rel="preconnect" href="https:\/\/[a-z0-9]+\.supabase\.co">/, '');
 html = replaceOnce(html, /\s*<script src="https:\/\/cdn\.jsdelivr\.net\/npm\/@supabase\/supabase-js@2"><\/script>/, '', 'script de supabase-js');
-html = replaceOnce(html, '<link rel="stylesheet" href="styles.css">', () => '<style>\n' + read('styles.css') + '\n</style>', 'link a styles.css');
+html = replaceOnce(html, '<link rel="stylesheet" href="styles.css">', () => '<style>\n' + read('styles.css') + '\n' + readFileSync(join(HERE, 'client', 'tema.css'), 'utf8') + '\n</style>', 'link a styles.css');
+// Diseño Cazatalentos: encabezado, pestañas, KPIs y filtros nuevos (mismos ids que usa el JS).
+html = replaceOnce(html, /<nav class="topnav">[\s\S]*?(?=\s*<!-- Aviso de datos)/, () => readFileSync(join(HERE, 'client', 'tema-header.html'), 'utf8'), 'encabezado y filtros');
+html = replaceOnce(html, /\s*<div class="kpi-row" id="kpi-row"><\/div>/, '', 'kpi-row del pipeline');
+html = replaceOnce(html, /(<div id="view-pipeline">[\s\S]*?)<thead><tr>[\s\S]*?<\/tr><\/thead>/, (_, pre) => pre + '<thead><tr><th>Búsqueda</th><th>Condiciones</th><th>Plazo y fases</th><th>Seguimiento</th><th>Enviados al área</th><th>Ingreso</th><th>Estado</th></tr></thead>', 'encabezados de la tabla');
 // Arranca mostrando "Cargando…" en vez del login (entra directo al panel).
 html = replaceOnce(html, '<div id="login-screen">', '<div id="login-screen" class="hidden">', 'login-screen');
 html = replaceOnce(html, '<div id="loading-screen" class="hidden">', '<div id="loading-screen">', 'loading-screen');

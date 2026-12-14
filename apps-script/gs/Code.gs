@@ -2,7 +2,7 @@
 //  CODE.GS — web app (doGet) y menú de la planilla
 // ══════════════════════════════════════════════
 
-const VERSION_PORTAL = '2026-12-14 v6';
+const VERSION_PORTAL = '2026-12-14 v7';
 
 function doGet() {
   const tpl = HtmlService.createTemplateFromFile('Index');
