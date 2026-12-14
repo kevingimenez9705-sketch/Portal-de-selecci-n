@@ -132,6 +132,7 @@ function diagnosticarLogin() {
 function authSession(token) {
   try {
     if (CONFIG.SIN_LOGIN) {
+      autoImportar_();
       const p = perfilSinLogin_();
       return JSON.stringify({ data: { access_token: 'sin-login', user: { id: p.id, email: p.email } }, error: null });
     }

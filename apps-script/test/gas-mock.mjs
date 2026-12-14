@@ -37,6 +37,7 @@ class Sheet {
         if (c + nc - 1 > this.maxCols) throw new Error('fuera de columnas: ' + (c + nc - 1) + ' > ' + this.maxCols);
         return new Range(this, r, c, nr, nc);
     }
+    getDataRange() { return this.getRange(1, 1, Math.max(1, this.getLastRow()), Math.max(1, this.getLastColumn())); }
     getLastRow() { let n = 0; this.cells.forEach((row, i) => { if (row && row.some(v => v !== '' && v != null)) n = i + 1; }); return n; }
     getLastColumn() { let n = 0; this.cells.forEach(row => row && row.forEach((v, j) => { if (v !== '' && v != null) n = Math.max(n, j + 1); })); return n; }
     getMaxRows() { return this.maxRows; }

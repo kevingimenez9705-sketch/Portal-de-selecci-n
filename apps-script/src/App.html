@@ -902,6 +902,14 @@ async function initApp() {
 }
 initApp();
 
+
+// ── Apps Script: entrar directo al panel (sin landing ni login) ──
+function showHome() {
+    document.getElementById('login-screen').classList.add('hidden');
+    document.getElementById('landing-screen').classList.add('hidden');
+    goToApp();
+}
+
 </script>
 
 <script>

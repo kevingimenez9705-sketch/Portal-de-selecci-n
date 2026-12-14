@@ -8,8 +8,8 @@
 // ══════════════════════════════════════════════
 
 const CONFIG = {
-  // ID de la planilla base. Vacío = usa la planilla a la que está vinculado el
-  // script, o la guardada en Propiedades del script, o crea una nueva en setup().
+  // Planilla con los datos: pegá acá el LINK (o el ID) de tu planilla, la que tiene
+  // la pestaña "Búsquedas". Vacío = usa la planilla vinculada o la que creó setup().
   SPREADSHEET_ID: '',
   // Carpeta de Drive para los PDF de las búsquedas. Vacío = se crea en setup().
   DRIVE_FOLDER_ID: '',
@@ -32,7 +32,9 @@ function props_() { return PropertiesService.getScriptProperties(); }
 function getSS_() {
   if (getSS_._ss) return getSS_._ss;
   const p = props_();
-  let id = CONFIG.SPREADSHEET_ID || p.getProperty('SPREADSHEET_ID');
+  const cfg = String(CONFIG.SPREADSHEET_ID || '').trim();
+  const m = cfg.match(/\/d\/([a-zA-Z0-9_-]+)/);
+  let id = (m ? m[1] : cfg) || p.getProperty('SPREADSHEET_ID');
   let ss = null;
   if (id) ss = SpreadsheetApp.openById(id);
   else {
@@ -608,6 +610,7 @@ function diagnosticarLogin() {
 function authSession(token) {
   try {
     if (CONFIG.SIN_LOGIN) {
+      autoImportar_();
       const p = perfilSinLogin_();
       return JSON.stringify({ data: { access_token: 'sin-login', user: { id: p.id, email: p.email } }, error: null });
     }
@@ -957,6 +960,30 @@ function importarDesdePestanas() {
   Logger.log(resumen.join('\n'));
   try { SpreadsheetApp.getUi().alert('Importación terminada\n\n' + resumen.join('\n')); } catch (e) { /* ejecutado desde el editor */ }
   return resumen;
+}
+
+// Si la tabla del portal está vacía y la planilla tiene la pestaña "Búsquedas",
+// la importa sola al abrir el portal (una vez).
+function autoImportar_() {
+  try {
+    if (loadTable_('busquedas').rows.length) return;
+    if (!buscarPestana_('busquedas', 'busquedas')) return;
+    importarDesdePestanas();
+    invalidate_('busquedas'); invalidate_('candidatos');
+  } catch (e) {
+    Logger.log('autoImportar_: ' + e.message);
+  }
+}
+
+// Diagnóstico: ejecutar desde el editor y mandar captura del registro.
+function diagnosticarDatos() {
+  const ss = getSS_();
+  Logger.log('Planilla que usa el portal: ' + ss.getName() + ' → ' + ss.getUrl());
+  Logger.log('Pestañas: ' + ss.getSheets().map(s => s.getName() + ' (' + Math.max(0, s.getLastRow() - 1) + ' filas)').join(', '));
+  const pb = buscarPestana_('busquedas', 'busquedas');
+  Logger.log(pb ? 'Pestaña con tus datos: "' + pb.getName() + '"' : 'NO encontré la pestaña "Búsquedas" en esta planilla: pegá el link de tu planilla en CONFIG.SPREADSHEET_ID');
+  invalidate_('busquedas');
+  Logger.log('Búsquedas que ve el portal: ' + loadTable_('busquedas').rows.length);
 }
 
 // ══════════════════════════════════════════════

@@ -196,3 +196,27 @@ function importarDesdePestanas() {
   try { SpreadsheetApp.getUi().alert('Importación terminada\n\n' + resumen.join('\n')); } catch (e) { /* ejecutado desde el editor */ }
   return resumen;
 }
+
+// Si la tabla del portal está vacía y la planilla tiene la pestaña "Búsquedas",
+// la importa sola al abrir el portal (una vez).
+function autoImportar_() {
+  try {
+    if (loadTable_('busquedas').rows.length) return;
+    if (!buscarPestana_('busquedas', 'busquedas')) return;
+    importarDesdePestanas();
+    invalidate_('busquedas'); invalidate_('candidatos');
+  } catch (e) {
+    Logger.log('autoImportar_: ' + e.message);
+  }
+}
+
+// Diagnóstico: ejecutar desde el editor y mandar captura del registro.
+function diagnosticarDatos() {
+  const ss = getSS_();
+  Logger.log('Planilla que usa el portal: ' + ss.getName() + ' → ' + ss.getUrl());
+  Logger.log('Pestañas: ' + ss.getSheets().map(s => s.getName() + ' (' + Math.max(0, s.getLastRow() - 1) + ' filas)').join(', '));
+  const pb = buscarPestana_('busquedas', 'busquedas');
+  Logger.log(pb ? 'Pestaña con tus datos: "' + pb.getName() + '"' : 'NO encontré la pestaña "Búsquedas" en esta planilla: pegá el link de tu planilla en CONFIG.SPREADSHEET_ID');
+  invalidate_('busquedas');
+  Logger.log('Búsquedas que ve el portal: ' + loadTable_('busquedas').rows.length);
+}

@@ -6,8 +6,8 @@
 // ══════════════════════════════════════════════
 
 const CONFIG = {
-  // ID de la planilla base. Vacío = usa la planilla a la que está vinculado el
-  // script, o la guardada en Propiedades del script, o crea una nueva en setup().
+  // Planilla con los datos: pegá acá el LINK (o el ID) de tu planilla, la que tiene
+  // la pestaña "Búsquedas". Vacío = usa la planilla vinculada o la que creó setup().
   SPREADSHEET_ID: '',
   // Carpeta de Drive para los PDF de las búsquedas. Vacío = se crea en setup().
   DRIVE_FOLDER_ID: '',
@@ -30,7 +30,9 @@ function props_() { return PropertiesService.getScriptProperties(); }
 function getSS_() {
   if (getSS_._ss) return getSS_._ss;
   const p = props_();
-  let id = CONFIG.SPREADSHEET_ID || p.getProperty('SPREADSHEET_ID');
+  const cfg = String(CONFIG.SPREADSHEET_ID || '').trim();
+  const m = cfg.match(/\/d\/([a-zA-Z0-9_-]+)/);
+  let id = (m ? m[1] : cfg) || p.getProperty('SPREADSHEET_ID');
   let ss = null;
   if (id) ss = SpreadsheetApp.openById(id);
   else {

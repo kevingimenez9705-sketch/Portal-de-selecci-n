@@ -50,6 +50,18 @@ function adaptJs(name, code) {
             "if (error) { errEl.textContent = (error.code === 'invalid_credentials' && /Invalid login/.test(error.message || '')) ? 'Email o contraseña incorrectos' : (error.message || 'Error al ingresar');",
             'mensaje de error del login');
     }
+    if (name === 'core.js') {
+        // Apps Script: sin landing de fotos ni login → entra directo al panel (Pipeline).
+        code += `
+
+// ── Apps Script: entrar directo al panel (sin landing ni login) ──
+function showHome() {
+    document.getElementById('login-screen').classList.add('hidden');
+    document.getElementById('landing-screen').classList.add('hidden');
+    goToApp();
+}
+`;
+    }
     code = code.replace(/location\.reload\(\)/g, 'recargarApp()');
     code = code.replace(/en Supabase/g, 'en la planilla');
     if (/<\/script/i.test(code)) throw new Error('build: ' + name + ' contiene "</script"');
@@ -78,6 +90,9 @@ if (html.includes('<?')) throw new Error('build: index.html contiene "<?" (choca
 html = html.replace(/\s*<link rel="preconnect" href="https:\/\/[a-z0-9]+\.supabase\.co">/, '');
 html = replaceOnce(html, /\s*<script src="https:\/\/cdn\.jsdelivr\.net\/npm\/@supabase\/supabase-js@2"><\/script>/, '', 'script de supabase-js');
 html = replaceOnce(html, '<link rel="stylesheet" href="styles.css">', () => '<style>\n' + read('styles.css') + '\n</style>', 'link a styles.css');
+// Arranca mostrando "Cargando…" en vez del login (entra directo al panel).
+html = replaceOnce(html, '<div id="login-screen">', '<div id="login-screen" class="hidden">', 'login-screen');
+html = replaceOnce(html, '<div id="loading-screen" class="hidden">', '<div id="loading-screen">', 'loading-screen');
 // Fotos del equipo embebidas (Apps Script no sirve archivos estáticos).
 html = html.replace(/src="assest%20staff\/([^"]+)"/g, (_, f) => {
     const b64 = readFileSync(join(ROOT, 'assest staff', decodeURIComponent(f))).toString('base64');
