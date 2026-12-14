@@ -3087,8 +3087,24 @@ function czIniciales(sel) {
     if (!full[0]) return '··';
     return (full[0][0] + (full.length > 1 ? full[full.length - 1][0] : (full[0][1] || ''))).toUpperCase();
 }
+// Fotos del equipo: se toman de las tarjetas de la pantalla de inicio (oculta), que ya
+// traen cada imagen embebida; así no se repiten en el archivo.
+let _czFotos = null;
+function czFoto(sel) {
+    if (!_czFotos) {
+        _czFotos = {};
+        document.querySelectorAll('.landing-team-avatar').forEach(el => {
+            const m = (el.getAttribute('onclick') || '').match(/goToApp\('([^']+)'\)/);
+            const img = el.querySelector('img');
+            if (m && img && img.src) _czFotos[m[1]] = img.src;
+        });
+    }
+    return _czFotos[sel] || '';
+}
 function czAvatar(sel, extra = '') {
     const color = SELECTOR_COLORS[sel] || '#64748b';
+    const foto = czFoto(sel);
+    if (foto) return `<img class="cz-av cz-av-foto ${extra}" src="${foto}" alt="${esc(sel)}" style="border-color:${color}">`;
     return `<span class="cz-av ${extra}" style="background:${color}">${esc(czIniciales(sel))}</span>`;
 }
 const CZ_MESES = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'];
@@ -3106,7 +3122,7 @@ function czRenderUsuario() {
     sel.innerHTML = `<option value="">Todo el equipo</option>` +
         SELECTORES.map(s => `<option value="${esc(s)}" ${s === czUsuario ? 'selected' : ''}>${esc(CZ_NOMBRES[s] || s)}</option>`).join('');
     const av = document.getElementById('cz-user-av');
-    if (av) { av.textContent = czUsuario ? czIniciales(czUsuario) : 'EQ'; av.style.background = czUsuario ? (SELECTOR_COLORS[czUsuario] || '#64748b') : '#64748b'; }
+    if (av) av.outerHTML = czUsuario ? czAvatar(czUsuario).replace('class="cz-av', 'id="cz-user-av" class="cz-av') : '<span class="cz-av" id="cz-user-av">EQ</span>';
 }
 function czElegirUsuario(v) {
     czUsuario = v;
