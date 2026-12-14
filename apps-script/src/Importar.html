@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<base target="_top">
+<script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+<style>
+  body { font-family: Arial, sans-serif; font-size: 13px; color: #1f2937; margin: 0; padding: 4px 2px; }
+  label { display: block; font-weight: bold; margin: 12px 0 4px; }
+  select, input[type=file] { width: 100%; padding: 6px; box-sizing: border-box; }
+  .tip { color: #6b7280; font-size: 12px; margin-top: 4px; }
+  button { margin-top: 16px; padding: 9px 18px; border: none; border-radius: 6px; background: #2b4c86; color: #fff; font-weight: bold; cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  #log { margin-top: 12px; white-space: pre-wrap; font-size: 12px; }
+  .err { color: #9b2226; }
+</style>
+</head>
+<body>
+  <label>Archivo (CSV, XLSX o XLS)</label>
+  <input type="file" id="file" accept=".csv,.xlsx,.xls,.txt">
+  <div class="tip">Fila 1 = nombres de columna del portal (id, numero, puesto, busqueda_id, nombre...). En un Excel con varias pestañas llamadas como las tablas, se importan todas juntas.</div>
+
+  <label>Tabla de destino (si el archivo tiene una sola hoja)</label>
+  <select id="tabla"></select>
+
+  <label>Modo</label>
+  <select id="modo">
+    <option value="reemplazar">Reemplazar el contenido de la tabla</option>
+    <option value="agregar">Agregar filas a lo que ya hay</option>
+  </select>
+
+  <button id="btn" onclick="importar()">Importar</button>
+  <div id="log"></div>
+
+<script>
+  const $ = id => document.getElementById(id);
+  let TABLAS = [];
+  google.script.run.withSuccessHandler(ts => {
+    TABLAS = ts;
+    $('tabla').innerHTML = ts.map(t => '<option>' + t + '</option>').join('');
+  }).tablasImportables();
+
+  function log(msg, err) {
+    const d = document.createElement('div');
+    d.textContent = msg; if (err) d.className = 'err';
+    $('log').appendChild(d);
+  }
+  const run = (fn, ...a) => new Promise((ok, ko) => google.script.run.withSuccessHandler(ok).withFailureHandler(ko)[fn](...a));
+
+  function leer(file) {
+    return new Promise((ok, ko) => {
+      const fr = new FileReader();
+      fr.onload = () => ok(fr.result);
+      fr.onerror = () => ko(fr.error);
+      fr.readAsArrayBuffer(file);
+    });
+  }
+
+  // Fechas de Excel → AAAA-MM-DD (o con hora si la tiene); el resto, texto tal cual.
+  function aTexto(v) {
+    if (v instanceof Date) {
+      v = new Date(Math.round(v.getTime() / 60000) * 60000); // SheetJS puede correr la fecha unos segundos
+      const p = n => String(n).padStart(2, '0');
+      const d = v.getFullYear() + '-' + p(v.getMonth() + 1) + '-' + p(v.getDate());
+      return (v.getHours() || v.getMinutes()) ? d + 'T' + p(v.getHours()) + ':' + p(v.getMinutes()) + ':00' : d;
+    }
+    return v == null ? '' : String(v);
+  }
+
+  async function importar() {
+    const file = $('file').files[0];
+    if (!file) { log('Elegí un archivo', true); return; }
+    if (typeof XLSX === 'undefined') { log('No se pudo cargar el lector de Excel (revisá la conexión)', true); return; }
+    $('btn').disabled = true; $('log').innerHTML = '';
+    try {
+      const buf = await leer(file);
+      const esCsv = /\.(csv|txt)$/i.test(file.name);
+      let wb;
+      if (esCsv) {
+        let txt = new TextDecoder('utf-8').decode(buf).replace(/^﻿/, '');
+        const primera = txt.split(/\r?\n/)[0] || '';
+        const sep = (primera.split(';').length > primera.split(',').length) ? ';' : ',';
+        wb = XLSX.read(txt, { type: 'string', FS: sep, raw: true });
+      } else {
+        wb = XLSX.read(buf, { type: 'array', cellDates: true });
+      }
+      const hojas = wb.SheetNames.filter(n => TABLAS.indexOf(n.trim().toLowerCase()) !== -1);
+      const trabajos = hojas.length
+        ? hojas.map(n => ({ hoja: n, tabla: n.trim().toLowerCase() }))
+        : [{ hoja: wb.SheetNames[0], tabla: $('tabla').value }];
+      for (const tr of trabajos) {
+        const filas = XLSX.utils.sheet_to_json(wb.Sheets[tr.hoja], { defval: '', raw: true }).map(f => {
+          const o = {};
+          Object.keys(f).forEach(k => { o[k] = aTexto(f[k]); });
+          return o;
+        });
+        log('Importando ' + filas.length + ' filas en "' + tr.tabla + '"…');
+        const r = await run('importarFilas', tr.tabla, JSON.stringify(filas), $('modo').value);
+        log('✓ ' + r);
+      }
+      log('Listo. Ya podés cerrar esta ventana.');
+    } catch (e) {
+      log('Error: ' + (e && e.message || e), true);
+    } finally {
+      $('btn').disabled = false;
+    }
+  }
+</script>
+</body>
+</html>
