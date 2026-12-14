@@ -48,6 +48,9 @@ function adaptJs(name, code) {
             "${czOpcionesSelector(c.selector).map(s => `<option ${c.selector === s ? 'selected' : ''}>${s}</option>`).join('')}", 'selector de fichas');
     }
     if (name === 'core.js') {
+        // Comentarios del equipo (tabla comentarios_equipo) embebidos en cada búsqueda.
+        code = replaceOnce(code, "const BUSQUEDA_SELECT = '*, estado_log(*), candidatos(*), psicotecnicos(*), verificaciones(*), archivos(*)';",
+            "const BUSQUEDA_SELECT = '*, estado_log(*), candidatos(*), psicotecnicos(*), verificaciones(*), archivos(*), comentarios_equipo(*)';", 'BUSQUEDA_SELECT');
         // Cada página es una llamada a google.script.run: páginas más grandes = menos viajes.
         code = code.replace(/const CARGA_PAGINA\s*=\s*100;/, 'const CARGA_PAGINA      = 500;');
     }

@@ -170,3 +170,15 @@ body { background: var(--cz-bg); }
   .cz-top { padding: 10px 14px; } .cz-top-user { display: none; }
   .cz-main.main { padding: 0 12px 24px; }
 }
+
+/* Burbuja de comentarios del equipo */
+.cz-bubble { margin-top: 12px; background: #f1f5fb; border: 1px solid #dbe4f0; border-radius: 12px 12px 12px 4px; padding: 8px 10px; }
+.cz-bubble-h { font-size: 11px; font-weight: 800; color: #334155; margin-bottom: 6px; }
+.cz-bubble-h span { background: var(--cz-navy-2); color: #fff; border-radius: 999px; padding: 0 6px; font-size: 10px; margin-left: 4px; }
+.cz-msg { display: flex; gap: 6px; margin-bottom: 6px; }
+.cz-av-xs { width: 20px; height: 20px; font-size: 8px; border-width: 1px; }
+.cz-msg-b { background: #fff; border-radius: 4px 10px 10px 10px; padding: 4px 8px; flex: 1; min-width: 0; box-shadow: 0 1px 2px rgba(15,23,42,.06); }
+.cz-msg-h { display: flex; gap: 6px; align-items: baseline; font-size: 11px; }
+.cz-msg-h span { color: var(--cz-muted); font-size: 10px; margin-left: auto; }
+.cz-msg-t { font-size: 12px; white-space: pre-wrap; word-break: break-word; }
+.cz-bubble .cz-add button { font-size: 12px; }

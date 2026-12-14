@@ -20,7 +20,7 @@ const CONFIG = {
   // Días que dura una sesión iniciada con email y contraseña.
   SESSION_DAYS: 7,
   // Hojas que usa el portal.
-  TABLES: ['busquedas', 'candidatos', 'estado_log', 'historial', 'psicotecnicos', 'verificaciones', 'archivos', 'profiles'],
+  TABLES: ['busquedas', 'candidatos', 'estado_log', 'historial', 'psicotecnicos', 'verificaciones', 'archivos', 'profiles', 'comentarios_equipo'],
   // Clave foránea de las tablas hijas hacia "busquedas".
   FK: 'busqueda_id',
   // Zona horaria para convertir fechas que alguien cargue a mano en la planilla.
@@ -83,7 +83,7 @@ function setup() {
 //  CODE.GS — web app (doGet) y menú de la planilla
 // ══════════════════════════════════════════════
 
-const VERSION_PORTAL = '2026-12-14 v9';
+const VERSION_PORTAL = '2026-12-14 v10';
 
 function doGet() {
   const tpl = HtmlService.createTemplateFromFile('Index');

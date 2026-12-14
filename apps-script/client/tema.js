@@ -13,7 +13,7 @@ const CZ_NOMBRES = {
 };
 // Selectores que ya no se ofrecen como opción (sus búsquedas se conservan y siguen
 // apareciendo en "Todas", Estadísticas e Informe).
-const CZ_INACTIVOS = ['Milagros'];
+const CZ_INACTIVOS = ['Milagros', 'Angel', 'Romina'];
 function czSelectoresActivos() { return SELECTORES.filter(s => !CZ_INACTIVOS.includes(s)); }
 // Opciones para un desplegable: los activos + el actual si es uno inactivo (para no pisarlo).
 function czOpcionesSelector(actual) {
@@ -186,6 +186,49 @@ async function czAgregarCand(bid) {
     await loadData(bid); refreshBusqueda(bid); toast('Candidato agregado ✓');
 }
 
+// ── Comentarios del equipo (burbuja en la columna Búsqueda) ──
+// Distinto de "Seguimiento": aquello es el estado de la búsqueda (cuenta para
+// "Sin novedades" y el informe); esto es charla interna del equipo, con autor.
+function czComentarioHtml(c) {
+    return `<div class="cz-msg">${czAvatar(c.autor, 'cz-av-xs')}<div class="cz-msg-b">
+        <div class="cz-msg-h"><b>${esc(CZ_NOMBRES[c.autor] || c.autor || 'Equipo')}</b><span>${czFechaHora(c.fecha)}</span>
+            <button class="cz-x" onclick="czBorrarComentario(${c.id},${c.busqueda_id})" title="Borrar">✕</button></div>
+        <div class="cz-msg-t">${esc(c.texto)}</div></div></div>`;
+}
+function czFechaHora(iso) {
+    const d = new Date(iso);
+    if (isNaN(d)) return esc(iso || '');
+    return `${d.getDate()} ${CZ_MESES[d.getMonth()]} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+function czComentariosEquipo(b) {
+    const lista = (b.comentarios_equipo || []).slice().sort((a, x) => a.id - x.id);
+    const ult = lista.slice(-2);
+    const viejos = lista.slice(0, -2);
+    return `<div class="cz-bubble">
+        <div class="cz-bubble-h">💬 Comentarios del equipo${lista.length ? ` <span>${lista.length}</span>` : ''}</div>
+        ${viejos.length ? `<details class="cz-det"><summary>Ver ${viejos.length} anterior${viejos.length > 1 ? 'es' : ''}</summary>${viejos.map(czComentarioHtml).join('')}</details>` : ''}
+        ${ult.map(czComentarioHtml).join('') || '<div class="cz-muted">Todavía nadie comentó.</div>'}
+        <div class="cz-add"><input id="cz-com-${b.id}" placeholder="Escribí un comentario…" onkeydown="if(event.key==='Enter')czComentar(${b.id})"><button onclick="czComentar(${b.id})">➤</button></div>
+    </div>`;
+}
+async function czComentar(bid) {
+    const input = document.getElementById('cz-com-' + bid);
+    const texto = (input?.value || '').trim();
+    if (!texto) { input?.focus(); return; }
+    if (!czUsuario) { toast('Elegí quién sos (arriba a la derecha) para comentar', true); document.getElementById('cz-user')?.focus(); return; }
+    input.disabled = true;
+    const { error } = await sb.from('comentarios_equipo').insert({ busqueda_id: bid, texto, autor: czUsuario, fecha: new Date().toISOString() }).select();
+    input.disabled = false;
+    if (error) { toast('Error al comentar: ' + (error.message || ''), true); return; }
+    await loadData(bid); refreshBusqueda(bid);
+}
+async function czBorrarComentario(id, bid) {
+    if (!(await confirmar('¿Borrar este comentario?'))) return;
+    const { error } = await sb.from('comentarios_equipo').delete().eq('id', id);
+    if (error) { toast('Error: ' + (error.message || ''), true); return; }
+    await loadData(bid); refreshBusqueda(bid);
+}
+
 // ── Fila del Pipeline ──
 function czCandidato(c, b, isLocked) {
     let espera = '';
@@ -253,6 +296,7 @@ function renderRow(b) {
                     : `<select onchange="updateField(${b.id},'selector',this.value)">${czOpcionesSelector(b.selector).map(s => `<option value="${esc(s)}" ${b.selector === s ? 'selected' : ''}>${esc(CZ_NOMBRES[s] || s)}</option>`).join('')}</select>`}
             </div>
             ${!isLocked ? `<input class="cz-in cz-nivel" value="${esc(b.nivel)}" list="nivel-datalist-inline" placeholder="Nivel" onchange="updateField(${b.id},'nivel',this.value)" title="Nivel del cargo (define el plazo)">` : ''}
+            ${czComentariosEquipo(b)}
         </td>
         <td class="cz-c-cond">
             ${isLocked ? `<div class="cz-sueldo">${b.sueldo ? fmtMoney(b.sueldo) : 'Sin sueldo'}</div>`
