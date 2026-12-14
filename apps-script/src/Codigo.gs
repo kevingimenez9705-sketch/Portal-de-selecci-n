@@ -13,6 +13,10 @@ const CONFIG = {
   SPREADSHEET_ID: '',
   // Carpeta de Drive para los PDF de las búsquedas. Vacío = se crea en setup().
   DRIVE_FOLDER_ID: '',
+  // true = sin pantalla de login: todos entran directo como administrador.
+  // Ojo: cualquiera con el link de la app ve y edita los datos. Para limitarlo,
+  // implementar con "Quién tiene acceso: Solo yo" o tu organización.
+  SIN_LOGIN: true,
   // Días que dura una sesión iniciada con email y contraseña.
   SESSION_DAYS: 7,
   // Hojas que usa el portal.
@@ -515,7 +519,28 @@ function userFromToken_(token) {
   return p ? { id: p.id, email: p.email, rol: p.rol } : null;
 }
 
+// Perfil fijo que se usa cuando CONFIG.SIN_LOGIN = true (se crea solo en "profiles").
+const PERFIL_SIN_LOGIN_ = { id: 'portal-sin-login', email: 'portal@local', nombre: 'Equipo de Selección', rol: 'admin' };
+function perfilSinLogin_() {
+  const existente = loadTable_('profiles').rows.find(p => String(p.id) === PERFIL_SIN_LOGIN_.id);
+  if (existente) return existente;
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    invalidate_('profiles');
+    const t = loadTable_('profiles');
+    const ya = t.rows.find(p => String(p.id) === PERFIL_SIN_LOGIN_.id);
+    if (ya) return ya;
+    const nuevo = doInsert_(t, Object.assign({}, PERFIL_SIN_LOGIN_))[0];
+    SpreadsheetApp.flush();
+    return nuevo;
+  } finally {
+    lock.releaseLock();
+  }
+}
+
 function requireUser_(token) {
+  if (CONFIG.SIN_LOGIN) { const p = perfilSinLogin_(); return { id: p.id, email: p.email, rol: 'admin' }; }
   const u = userFromToken_(token);
   if (!u) throw dbError_('JWT expired: la sesión venció, volvé a ingresar', 'AUTH');
   return u;
@@ -581,6 +606,10 @@ function diagnosticarLogin() {
 
 function authSession(token) {
   try {
+    if (CONFIG.SIN_LOGIN) {
+      const p = perfilSinLogin_();
+      return JSON.stringify({ data: { access_token: 'sin-login', user: { id: p.id, email: p.email } }, error: null });
+    }
     const u = userFromToken_(token);
     if (u) return JSON.stringify({ data: { access_token: token, user: { id: u.id, email: u.email } }, error: null });
     // Acceso con la cuenta de Google (solo devuelve email dentro del mismo dominio Workspace).

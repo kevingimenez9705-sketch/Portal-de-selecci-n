@@ -11,6 +11,10 @@ const CONFIG = {
   SPREADSHEET_ID: '',
   // Carpeta de Drive para los PDF de las búsquedas. Vacío = se crea en setup().
   DRIVE_FOLDER_ID: '',
+  // true = sin pantalla de login: todos entran directo como administrador.
+  // Ojo: cualquiera con el link de la app ve y edita los datos. Para limitarlo,
+  // implementar con "Quién tiene acceso: Solo yo" o tu organización.
+  SIN_LOGIN: true,
   // Días que dura una sesión iniciada con email y contraseña.
   SESSION_DAYS: 7,
   // Hojas que usa el portal.
