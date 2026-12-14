@@ -1,0 +1,3022 @@
+<script>
+// ══════════════════════════════════════════════
+//  GS-CLIENT.JS — cliente compatible con supabase-js sobre google.script.run
+//  Expone window.gsClient con la misma forma que usa el portal:
+//    sb.from(t).select(...).eq(...).order(...)...   (thenable → {data, error})
+//    sb.rpc(nombre), sb.auth.*, sb.storage.from(bucket).*
+//  Así core.js / actions.js / render.js / ui.js / stats-charts.js funcionan
+//  sin cambios: cada consulta se resuelve en Db.gs contra Google Sheets.
+// ══════════════════════════════════════════════
+(function () {
+    const TOKEN_KEY = 'portal_sel_token';
+    let memToken = null;
+    const tokenStore = {
+        get() { try { return localStorage.getItem(TOKEN_KEY) || memToken; } catch (e) { return memToken; } },
+        set(v) { memToken = v; try { v ? localStorage.setItem(TOKEN_KEY, v) : localStorage.removeItem(TOKEN_KEY); } catch (e) { /* sin localStorage */ } },
+    };
+    let sessionCache = null;
+
+    function run(fn, ...args) {
+        return new Promise((resolve, reject) => {
+            google.script.run.withSuccessHandler(resolve).withFailureHandler(reject)[fn](...args);
+        });
+    }
+    async function runJson(fn, ...args) {
+        try {
+            const r = await run(fn, ...args);
+            const out = typeof r === 'string' ? JSON.parse(r) : (r || { data: null, error: null });
+            if (out.error && out.error.code === 'AUTH') { tokenStore.set(null); sessionCache = null; }
+            return out;
+        } catch (e) {
+            return { data: null, error: { message: (e && e.message) || String(e), code: '' } };
+        }
+    }
+
+    class Query {
+        constructor(table) {
+            this.req = { table, op: 'select', select: '*', filters: [], order: [] };
+        }
+        select(cols = '*') {
+            if (this.req.op === 'select') this.req.select = cols || '*';
+            else this.req.returning = cols || '*';
+            return this;
+        }
+        insert(values) { this.req.op = 'insert'; this.req.values = values; return this; }
+        update(values) { this.req.op = 'update'; this.req.values = values; return this; }
+        delete() { this.req.op = 'delete'; return this; }
+        _f(op, col, value) { this.req.filters.push({ op, col, value }); return this; }
+        eq(c, v)    { return this._f('eq', c, v); }
+        neq(c, v)   { return this._f('neq', c, v); }
+        gt(c, v)    { return this._f('gt', c, v); }
+        gte(c, v)   { return this._f('gte', c, v); }
+        lt(c, v)    { return this._f('lt', c, v); }
+        lte(c, v)   { return this._f('lte', c, v); }
+        like(c, v)  { return this._f('like', c, v); }
+        ilike(c, v) { return this._f('ilike', c, v); }
+        is(c, v)    { return this._f('is', c, v); }
+        in(c, arr)  { return this._f('in', c, arr); }
+        or(expr)    { return this._f('or', null, expr); }
+        order(col, opts = {}) { this.req.order.push({ col, asc: opts.ascending !== false }); return this; }
+        limit(n)    { this.req.limit = n; return this; }
+        range(a, b) { this.req.range = [a, b]; return this; }
+        single()      { this.req.single = true; return this; }
+        maybeSingle() { this.req.maybeSingle = true; return this; }
+        abortSignal() { return this; } // el timeout lo maneja Apps Script
+        _exec() {
+            return runJson('dbQuery', tokenStore.get() || '', JSON.stringify(this.req))
+                .then(r => ({ data: r.data, error: r.error || null }));
+        }
+        then(ok, fail) { return this._exec().then(ok, fail); }
+        catch(fail) { return this._exec().catch(fail); }
+    }
+
+    function fileToBase64(file) {
+        return new Promise((resolve, reject) => {
+            const fr = new FileReader();
+            fr.onload = () => resolve(String(fr.result).split(',')[1] || '');
+            fr.onerror = () => reject(fr.error);
+            fr.readAsDataURL(file);
+        });
+    }
+
+    async function getSession() {
+        if (sessionCache) return sessionCache;
+        const r = await runJson('authSession', tokenStore.get() || '');
+        if (r.data && r.data.access_token) { tokenStore.set(r.data.access_token); sessionCache = r.data; }
+        else { tokenStore.set(null); sessionCache = null; }
+        return sessionCache;
+    }
+
+    window.gsClient = {
+        from: (table) => new Query(table),
+        rpc: (name, args) => {
+            const exec = () => runJson('dbRpc', tokenStore.get() || '', name, JSON.stringify(args || {}))
+                .then(r => ({ data: r.data, error: r.error || null }));
+            // Thenable con abortSignal() para que conTimeout(sb.rpc(...)) funcione igual que en supabase-js.
+            return { abortSignal() { return this; }, then: (ok, fail) => exec().then(ok, fail) };
+        },
+        auth: {
+            async signInWithPassword({ email, password }) {
+                const r = await runJson('authLogin', email, password);
+                if (r.error || !r.data) return { data: { session: null }, error: r.error || { message: 'Login inválido' } };
+                tokenStore.set(r.data.access_token);
+                sessionCache = r.data;
+                return { data: { session: r.data, user: r.data.user }, error: null };
+            },
+            async signOut() {
+                const t = tokenStore.get();
+                tokenStore.set(null); sessionCache = null;
+                if (t) await runJson('authLogout', t);
+                return { error: null };
+            },
+            async getSession() { return { data: { session: await getSession() }, error: null }; },
+            async getUser() { const s = await getSession(); return { data: { user: s ? s.user : null }, error: null }; },
+        },
+        storage: {
+            from: (bucket) => ({
+                async upload(path, file) {
+                    try {
+                        const b64 = await fileToBase64(file);
+                        const r = await runJson('storageUpload', tokenStore.get() || '', bucket, path, b64, file.type || 'application/pdf');
+                        return { data: r.data, error: r.error || null };
+                    } catch (e) { return { data: null, error: { message: e.message || String(e) } }; }
+                },
+                async remove(paths) {
+                    const r = await runJson('storageRemove', tokenStore.get() || '', bucket, paths);
+                    return { data: r.data, error: r.error || null };
+                },
+                async createSignedUrl(path) {
+                    const r = await runJson('storageSignedUrl', tokenStore.get() || '', bucket, path);
+                    return { data: r.data, error: r.error || null };
+                },
+            }),
+        },
+    };
+
+    // Recargar la app: dentro del iframe de Apps Script location.reload() puede dejar
+    // la página en blanco, así que se navega a la URL de la web app.
+    window.recargarApp = function () {
+        const url = window.__APP_URL__;
+        if (url) { try { window.top.location.href = url; return; } catch (e) { /* sigue */ } }
+        location.reload();
+    };
+})();
+
+</script>
+
+<script>
+// ══════════════════════════════════════════════
+//  DATA.JS — configuración y datos de referencia
+//  (conexión a Supabase + listas/constantes fijas que usan core.js/render.js/etc.)
+// ══════════════════════════════════════════════
+// Apps Script: el cliente "sb" habla con Db.gs (Google Sheets) vía google.script.run.
+const sb = window.gsClient;
+
+const SELECTORES = ['Silvina','Romina','Claudia','Soledad','Juan Pablo','Angel','Noelia','Milagros'];
+// Mismo color que la tarjeta de cada uno en la landing ("Nuestro equipo"), para que
+// los chips de filtro se distingan del fondo y entre sí de un vistazo. Angel no tiene
+// tarjeta en la landing, así que tiene un color propio elegido acá.
+const SELECTOR_COLORS = {
+    'Silvina':     '#6a4c93',
+    'Romina':      '#9b2226', // var(--red)
+    'Claudia':     '#ca6702', // var(--orange)
+    'Soledad':     '#2b4c86', // var(--accent)
+    'Juan Pablo':  '#b5a300', // var(--yellow)
+    'Angel':       '#be185d',
+    'Noelia':      '#005f73', // var(--blue)
+    'Milagros':    '#2d6a4f', // var(--green)
+};
+const DEMORA_LIMITE = { 'Gerente/Director': 45, 'Jefe/Encargado': 30, 'Otros': 15 };
+const ALERTA_SECTOR_LIMITE_HD = 3; // 72hs hábiles sin respuesta del sector desde "Enviado al sector"
+const VERIF_EN_CURSO = ['Pendiente','En proceso'];
+const HERRAMIENTAS = ['PC', 'Celular', 'Notebook', 'Línea de teléfono'];
+const FICHA_SIMPLE_OPTS = ['Pendiente', 'OK', 'Observado', 'No Apto'];
+const FICHA_PSICO_OPTS  = ['Pendiente', 'Apto', 'Apto con observaciones', 'Apto con reservas', 'No Apto'];
+
+</script>
+
+<script>
+// ══════════════════════════════════════════════
+//  CORE.JS — estado global, sesión/login, carga de datos desde Supabase,
+//  alcance por selector y utilidades de fechas/días hábiles.
+// ══════════════════════════════════════════════
+
+
+// Búsqueda en Proceso con al menos un candidato "Enviado al área" hace 3+ días hábiles sin respuesta
+// (descontando los días hábiles justificados que no dependen del equipo).
+function alertaSectorVencido(b) {
+    if (b.status !== 'Proceso') return false;
+    return (b.candidatos || []).some(c => {
+        if (c.estado !== 'Enviado' || !c.fecha_envio) return false;
+        const d = Math.max(0, daysDiff(c.fecha_envio) - (c.demora_descuento_dias || 0));
+        return d >= ALERTA_SECTOR_LIMITE_HD;
+    });
+}
+
+// Búsquedas con datos que ensucian el informe: se cerraron sin fecha de ingreso, o tienen un
+// candidato con oferta pero la búsqueda todavía no tiene "Decisión del sector" cargada.
+function datosIncompletos(b) {
+    if ((b.status === 'Cerrada' || b.status === 'Finalizada') && !b.ingreso) return true;
+    if ((b.candidatos || []).some(c => c.estado === 'Oferta') && !b.decision_sector) return true;
+    return false;
+}
+function verifEnCurso(r) { return VERIF_EN_CURSO.includes(r); }
+let busquedas = [];
+let unassignedCandidatos = [];
+let filteredIds = null;
+let currentCategoria = 'general';
+let currentProfile = null;
+let nroSeq = 1;
+// Selector activo en el filtro de la barra (los chips clickeables), o '' = "Todos".
+// Es un filtro más, como el de estado o departamento — no identifica quién usa
+// el panel (todo el equipo entra con la misma cuenta), solo acota qué se ve.
+let selectorFiltroActivo = '';
+
+// true cuando se entró "aislado" a la info de un solo selector (clic en su
+// foto en la landing). Todo el equipo comparte el mismo login — esto no es un
+// permiso por persona, es solo un modo de pantalla: mientras está activo se
+// ve nada más lo de ese selector y se ocultan los chips de los demás y el
+// panel general (Estadísticas/Gráficos/Análisis/Informe). Se sale con el
+// botón "Ver panel general" y vuelve todo a la vista de siempre, sin filtrar.
+let vistaAislada = false;
+
+function isAdmin() { return currentProfile?.rol === 'admin'; }
+// Fecha local (AAAA-MM-DD). toISOString() da la fecha UTC: en Argentina, después
+// de las 21 hs devolvía el día de mañana.
+function fechaLocalISO(d = new Date()) {
+    return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+}
+function today() { return fechaLocalISO(); }
+
+// Escapa texto cargado por usuarios antes de meterlo en el HTML (comentarios,
+// nombres, puestos…): sin esto, un texto con etiquetas se ejecutaba en la pantalla de todos.
+function esc(v) {
+    if (v === null || v === undefined) return '';
+    return String(v).replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+}
+
+// Soledad (jefa de Selección Staff) ve su Pipeline/Fichas igual que cualquier
+// selector (acotado a lo suyo), pero además es la única que puede ver los
+// totales del equipo (Estadísticas/Gráficos/Informe) aunque esté en vista
+// aislada — el resto del equipo solo ve esos paneles generales fuera de la
+// vista aislada.
+function esVistaSoledad() { return vistaAislada && selectorFiltroActivo === 'Soledad'; }
+
+// Muestra/oculta los chips, el botón de salida y las pestañas de panel general
+// según el modo actual. Se llama al entrar al dashboard, al entrar/salir de
+// la vista aislada, y al loguearse (por si cambió el rol admin).
+function aplicarVisibilidadPanelGeneral() {
+    const esAdmin = isAdmin();
+    const esSoledad = esVistaSoledad();
+    const chipsBox = document.getElementById('selector-chips');
+    const salirBtn = document.getElementById('salir-vista-aislada');
+    if (chipsBox) chipsBox.classList.toggle('hidden', vistaAislada);
+    if (salirBtn) salirBtn.classList.toggle('hidden', !vistaAislada);
+    // Estadísticas y Gráficos ya eran solo-admin de antes; acá se agrega la
+    // excepción de Soledad, que los ve también en su vista aislada.
+    ['nav-stats', 'nav-charts'].forEach(id => {
+        document.getElementById(id)?.classList.toggle('hidden', (vistaAislada && !esSoledad) || !esAdmin);
+    });
+    // Análisis por Selector queda afuera de la excepción: es el detalle de
+    // rendimiento de cada selector, no un total, y no fue pedido para Soledad.
+    document.getElementById('nav-analisis')?.classList.toggle('hidden', vistaAislada || !esAdmin);
+    // Informe (resumen + descarga CSV de todas las búsquedas) no es solo-admin,
+    // pero también se abre para Soledad en su vista aislada.
+    document.getElementById('nav-informe')?.classList.toggle('hidden', vistaAislada && !esSoledad);
+    // La base de postulantes (DNI, CUIL, celular, domicilio) se descarga solo como admin.
+    document.getElementById('informe-base-card')?.classList.toggle('hidden', !esAdmin);
+    document.getElementById('fichas-descargar-base')?.classList.toggle('hidden', !esAdmin);
+}
+
+// ══════════════════════════════════════════════
+//  CHIPS DE SELECTOR — filtro por nombre con un clic, directo en la barra
+// ══════════════════════════════════════════════
+// Dibuja "Todos" + un botón por cada SELECTORES en la barra de filtros. Un
+// solo lugar de origen de la lista (antes estaba repetida a mano en varios
+// <select> del HTML).
+function renderSelectorChips() {
+    const box = document.getElementById('selector-chips');
+    if (!box) return;
+    box.innerHTML = ['', ...SELECTORES].map(s => {
+        const activo = s === selectorFiltroActivo;
+        // "Todos" queda con el estilo neutro por defecto (ver .selector-chip en el CSS);
+        // cada selector usa el mismo color que su tarjeta en la landing (SELECTOR_COLORS),
+        // así se distingue del fondo, del resto de los filtros y de los demás selectores.
+        const color = s ? SELECTOR_COLORS[s] : null;
+        // Sin color (chip "Todos") no se pone el atributo style: así el CSS puede
+        // distinguir con :not([style]) el chip neutro de los que tienen color propio.
+        const styleAttr = color
+            ? ` style="${activo ? `background:${color};border-color:${color};color:#fff;`
+                                 : `background:${color}1a;border-color:${color}66;color:${color};`}"`
+            : '';
+        return `<button class="selector-chip${activo ? ' active' : ''}"${styleAttr} onclick="filtrarPorSelector('${s}')">${s || 'Todos'}</button>`;
+    }).join('');
+}
+// Filtra el Pipeline (y las fichas de Choferes/Ayudantes) por selector con un
+// clic — se comporta exactamente igual que cualquier otro filtro de la barra.
+// (Los chips están ocultos en vista aislada, pero el guard queda por las dudas.)
+function filtrarPorSelector(nombre) {
+    if (vistaAislada) return;
+    selectorFiltroActivo = nombre;
+    resetPaginado();
+    renderSelectorChips();
+    applyFilters(); // ya llama refreshView()
+}
+renderSelectorChips(); // los chips no dependen de datos: se dibujan apenas carga el script
+
+// Entra a la vista aislada de un selector (clic en su foto en la landing):
+// deja el Pipeline/Fichas fijos en su nombre y oculta chips + panel general.
+function entrarVistaAislada(nombre) {
+    vistaAislada = true;
+    selectorFiltroActivo = nombre;
+    aplicarVisibilidadPanelGeneral();
+    // Antes solo se filtraba la tabla sin elegir la vista: si la última pantalla
+    // había sido Gráficos, quedaba Gráficos visible y la tabla se armaba oculta.
+    showView('pipeline', document.getElementById('nav-pipeline'));
+}
+
+// Botón "Volver a selección": sale de la vista aislada y vuelve a la landing
+// (elegir selector), en vez de quedarse adentro con todo sin filtrar.
+function salirVistaAislada() {
+    vistaAislada = false;
+    selectorFiltroActivo = '';
+    showHome();
+}
+
+// Evita que el scroll del mouse sobre un input de fecha/número (foco activo) modifique
+// su valor "de arriba" sin que el usuario se dé cuenta (ej: año 2026 -> 0202 al scrollear).
+document.addEventListener('wheel', function (e) {
+    const el = e.target;
+    if (el && el.tagName === 'INPUT' && (el.type === 'date' || el.type === 'number') && document.activeElement === el) {
+        e.preventDefault();
+    }
+}, { passive: false });
+
+// Chequeo de sanidad para no guardar fechas con año inválido (ej: incompletas por scroll
+// accidental o edición a medio terminar del input nativo de fecha).
+function fechaValida(val) {
+    if (!val) return true;
+    const m = /^(\d{4})-\d{2}-\d{2}$/.exec(val);
+    if (!m) return true; // no tiene forma de fecha ISO, se deja pasar (no es este chequeo)
+    const anio = +m[1];
+    return anio >= 2000 && anio <= 2100;
+}
+
+let toastTimer;
+function toast(msg, isError = false) {
+    const t = document.getElementById('toast');
+    t.textContent = msg;
+    t.className = 'show' + (isError ? ' error' : '');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => t.className = '', isError ? 6000 : 3000);
+}
+
+// ══════════════════════════════════════════════
+//  DÍAS HÁBILES
+// ══════════════════════════════════════════════
+function workingDaysDiff(from, to = null) {
+    if (!from || !fechaValida(from) || (to && !fechaValida(to))) return 0;
+    const start = new Date(from + 'T00:00:00');
+    const end   = to ? new Date(to + 'T00:00:00') : new Date();
+    start.setHours(0, 0, 0, 0);
+    end.setHours(0, 0, 0, 0);
+    if (isNaN(start) || isNaN(end) || end <= start) return 0;
+    // Cálculo directo (sin iterar día por día): una fecha con año corrupto puede colar
+    // como Date válida aunque el salto sea de miles de años — iterar uno por uno ahí
+    // cuelga la pestaña entera (justo lo que pasaba). Con esta cuenta es siempre O(1).
+    const MS_DIA = 86400000;
+    const totalDias = Math.round((end - start) / MS_DIA);
+    if (totalDias > 200000) return 0; // ~550 años: dato corrupto, no una demora real
+    const count = Math.floor(totalDias / 7) * 5;
+    let dow = (start.getDay() + 1) % 7; // primer día después de "start"
+    let extra = 0;
+    for (let i = 0; i < totalDias % 7; i++) {
+        if (dow !== 0 && dow !== 6) extra++;
+        dow = (dow + 1) % 7;
+    }
+    return count + extra;
+}
+function daysDiff(from, to = null) { return workingDaysDiff(from, to); }
+
+// ══════════════════════════════════════════════
+//  TRAMOS DE DEMORA (en días hábiles)
+//  T1 · Selección : apertura (inicio) → enviado al sector (cp)
+//                   ↳ el contador principal (badge) se FRENA en este punto
+//  T2 · Sector    : enviado al sector (cp) → cierre/ingreso (o corriendo)
+//  Total = T1 + T2  (demora real de punta a punta)
+// ══════════════════════════════════════════════
+function tramosDemora(b) {
+    let t1, t1Run = false;
+    let t2 = 0, t2Run = false, t2NA = false;
+    let t3 = 0, t3Run = false, t3NA = false;
+    const t1From = b.inicio;
+    let t1To = null, t2From = b.cp || null, t2To = null, t3From = b.decision_sector || null, t3To = null;
+
+    // ── Tramo 1: cuánto tardó Selección en enviar el perfil al sector ──
+    if (b.cp) {
+        t1 = daysDiff(b.inicio, b.cp);          // frenado: ya se envió al sector
+        t1To = b.cp;
+    } else if (b.ingreso) {
+        t1 = daysDiff(b.inicio, b.ingreso);     // se cerró sin registrar el envío
+        t1To = b.ingreso;
+    } else {
+        t1 = daysDiff(b.inicio);                // sigue corriendo: todavía no se envió
+        t1Run = true;
+    }
+
+    // ── Tramo 2: cuánto tardó el sector en decidir (aprobar o rechazar) el perfil ──
+    if (b.cp) {
+        if (b.decision_sector) {
+            t2 = daysDiff(b.cp, b.decision_sector);   // frenado: el sector ya decidió
+            t2To = b.decision_sector;
+        } else if (b.ingreso) {
+            t2 = daysDiff(b.cp, b.ingreso);            // compatibilidad: sin fecha de decisión cargada, se usa el ingreso
+            t2To = b.ingreso;
+        } else {
+            t2 = daysDiff(b.cp);                        // sigue corriendo: el sector evalúa
+            t2Run = true;
+        }
+    } else {
+        t2NA = true;                                    // todavía no se envió al sector
+    }
+
+    // ── Tramo 3: espera entre la decisión del sector y el inicio real de tareas (ingreso) ──
+    if (b.decision_sector) {
+        if (b.ingreso) {
+            t3 = daysDiff(b.decision_sector, b.ingreso); // frenado: ya ingresó
+            t3To = b.ingreso;
+        } else {
+            t3 = daysDiff(b.decision_sector);            // sigue corriendo: esperando el inicio
+            t3Run = true;
+        }
+    } else {
+        t3NA = true;                                     // todavía no se registró la decisión del sector
+    }
+
+    return { t1, t1Run, t1From, t1To, t2, t2Run, t2NA, t2From, t2To, t3, t3Run, t3NA, t3From, t3To, total: (t1 || 0) + (t2 || 0) + (t3 || 0) };
+}
+
+// Muestra de qué fecha a qué fecha se está contando, para que el "Xhd" se entienda de un vistazo.
+function fmtRango(from, to, running) {
+    if (!from) return '';
+    const f = fmtFechaCorta(from);
+    if (running) return `${f} → hoy`;
+    if (!to) return f;
+    return `${f} → ${fmtFechaCorta(to)}`;
+}
+
+// Suma los días hábiles justificados (descontados) de todos los candidatos de la búsqueda.
+function descuentoJustificadoTotal(b) {
+    return (b.candidatos || []).reduce((a, c) => a + (c.demora_descuento_dias || 0), 0);
+}
+
+function renderDemoraBreakdown(b) {
+    const t = tramosDemora(b);
+    const live = run => run ? `<i class="fas fa-circle dm-live"></i>` : '';
+    const t2val = t.t2NA ? '—' : t.t2;
+    const t3val = t.t3NA ? '—' : t.t3;
+    const descuentoTotal = descuentoJustificadoTotal(b);
+    const totalAjustado = Math.max(0, t.total - descuentoTotal);
+    // Compatibilidad: si no se cargó "Decisión del sector" pero sí hay ingreso, el tramo 2 usa el ingreso como aproximación.
+    const t2Aprox = !b.decision_sector && b.cp && b.ingreso;
+    const rango1 = fmtRango(t.t1From, t.t1To, t.t1Run);
+    const rango2raw = t.t2NA ? 'Sin enviar al sector todavía' : fmtRango(t.t2From, t.t2To, t.t2Run);
+    const rango2 = t2Aprox ? `${rango2raw} (aprox., sin fecha de decisión cargada)` : rango2raw;
+    const rango3 = t.t3NA
+        ? (b.ingreso ? `Ingresó el ${fmtFechaCorta(b.ingreso)} — cargá "Decisión del sector" para medir esta espera` : 'Sin fecha de decisión del sector todavía')
+        : fmtRango(t.t3From, t.t3To, t.t3Run);
+    return `
+    <div class="demora-bd">
+        <div class="dm-row" title="Días hábiles desde la apertura hasta enviar el perfil al sector${t.t1Run ? ' (en curso · aún sin enviar)' : ''}">
+            <span class="dm-ico" style="color:var(--blue)"><i class="fas fa-paper-plane"></i></span>
+            <div class="dm-body">
+                <span class="dm-val">${t.t1}<span class="dm-u">hd</span>${live(t.t1Run)}</span>
+                <span class="dm-lbl">Envío al sector</span>
+                ${rango1 ? `<span class="dm-rango">${rango1}</span>` : ''}
+            </div>
+        </div>
+        <div class="dm-row" title="${t.t2NA ? 'Aún no se envió el perfil al sector' : (t2Aprox ? 'No se cargó la fecha de "Decisión del sector": se usa la fecha de ingreso como aproximación' : 'Días hábiles que tardó el sector en decidir (aprobar o rechazar) el perfil' + (t.t2Run ? ' (en curso)' : ''))}">
+            <span class="dm-ico" style="color:var(--orange)"><i class="fas fa-building"></i></span>
+            <div class="dm-body">
+                <span class="dm-val">${t2val}<span class="dm-u">hd</span>${live(t.t2Run)}</span>
+                <span class="dm-lbl">Decisión del sector${t2Aprox ? ' (aprox.)' : ''}</span>
+                ${rango2 ? `<span class="dm-rango">${rango2}</span>` : ''}
+            </div>
+        </div>
+        <div class="dm-row" title="${t.t3NA ? 'No se puede medir sin la fecha de "Decisión del sector"' : 'Días hábiles entre la decisión del sector y el inicio real de tareas' + (t.t3Run ? ' (en curso)' : '')}">
+            <span class="dm-ico" style="color:var(--green)"><i class="fas fa-hourglass-half"></i></span>
+            <div class="dm-body">
+                <span class="dm-val">${t3val}<span class="dm-u">hd</span>${live(t.t3Run)}</span>
+                <span class="dm-lbl">Espera de inicio</span>
+                ${rango3 ? `<span class="dm-rango">${rango3}</span>` : ''}
+            </div>
+        </div>
+        <div class="dm-row dm-total" title="Demora total del proceso: envío al sector + decisión del sector + espera de inicio (días hábiles)${descuentoTotal > 0 ? '. Se descontaron ' + descuentoTotal + 'hd justificados de candidatos (motivos ajenos al equipo).' : ''}">
+            <span class="dm-ico"><i class="fas fa-equals"></i></span>
+            <div class="dm-body">
+                <span class="dm-val">${t.total}<span class="dm-u">hd</span></span>
+                <span class="dm-lbl">Total proceso</span>
+                ${b.inicio ? `<span class="dm-rango">${fmtRango(b.inicio, b.ingreso, !b.ingreso)}</span>` : ''}
+            </div>
+        </div>
+        ${descuentoTotal > 0 ? `
+        <div class="dm-row dm-ajustado" title="Total proceso menos los días hábiles justificados de candidatos (motivos que no dependen del equipo)">
+            <span class="dm-ico" style="color:var(--green)"><i class="fas fa-check-double"></i></span>
+            <div class="dm-body">
+                <span class="dm-val">${totalAjustado}<span class="dm-u">hd</span></span>
+                <span class="dm-lbl">Total ajustado</span>
+                <span class="dm-rango">${t.total}hd − ${descuentoTotal}hd justificados</span>
+            </div>
+        </div>` : ''}
+    </div>`;
+}
+
+function showHome() {
+    document.getElementById('login-screen').classList.add('hidden');
+    document.getElementById('loading-screen').classList.add('hidden');
+    document.getElementById('app').classList.add('hidden');
+    document.getElementById('landing-screen').classList.remove('hidden');
+}
+
+// ══════════════════════════════════════════════
+//  LANDING CON VIDA — tilt 3D en las tarjetas del equipo (sigue al mouse),
+//  se atenúan las demás al enfocar una, botón principal "imán" y saludo
+//  según la hora. Todo progresivo: si algo falla, la landing sigue andando
+//  igual que antes (nada de esto es necesario para navegar).
+// ══════════════════════════════════════════════
+function initLandingVida() {
+    const sub = document.querySelector('.landing-hero-sub');
+    if (sub) {
+        const hora = new Date().getHours();
+        const saludo = hora < 12 ? 'Buenos días' : hora < 20 ? 'Buenas tardes' : 'Buenas noches';
+        sub.textContent = `${saludo} — acceso rápido a las búsquedas, postulantes y estadísticas del equipo.`;
+    }
+
+    document.querySelectorAll('.landing-team-card').forEach(card => {
+        card.addEventListener('mousemove', e => {
+            const r = card.getBoundingClientRect();
+            const px = (e.clientX - r.left) / r.width;
+            const py = (e.clientY - r.top) / r.height;
+            const rx = (0.5 - py) * 14;
+            const ry = (px - 0.5) * 14;
+            card.style.transition = 'box-shadow .3s ease, opacity .25s ease';
+            card.style.transform = `rotateX(${rx}deg) rotateY(${ry}deg) translateY(-3px) scale(1.03)`;
+            card.style.boxShadow = `0 16px 28px rgba(22,27,36,.18), 0 0 0 1px ${getComputedStyle(card).borderTopColor}`;
+        });
+        card.addEventListener('mouseenter', () => {
+            Array.from(card.parentElement.children).forEach(c => { if (c !== card) c.style.opacity = '.55'; });
+        });
+        card.addEventListener('mouseleave', () => {
+            Array.from(card.parentElement.children).forEach(c => { c.style.opacity = '1'; });
+            card.style.transition = 'transform .5s ease, box-shadow .3s ease, opacity .25s ease';
+            card.style.transform = '';
+            card.style.boxShadow = '';
+        });
+    });
+
+    const btnPrincipal = document.querySelector('.landing-hero-btn:not(.secondary)');
+    if (btnPrincipal) {
+        btnPrincipal.addEventListener('mousemove', e => {
+            const r = btnPrincipal.getBoundingClientRect();
+            const x = (e.clientX - r.left - r.width / 2) * 0.3;
+            const y = (e.clientY - r.top - r.height / 2) * 0.3;
+            btnPrincipal.style.transition = 'none';
+            btnPrincipal.style.transform = `translate(${x}px, ${y}px)`;
+        });
+        btnPrincipal.addEventListener('mouseleave', () => {
+            btnPrincipal.style.transition = 'transform .35s cubic-bezier(.34,1.56,.64,1)';
+            btnPrincipal.style.transform = 'translate(0,0)';
+        });
+    }
+}
+initLandingVida();
+
+// Si se pasa un nombre (clic en la foto de un selector desde la landing), entra
+// directo a la vista aislada de esa persona (ver entrarVistaAislada): solo su
+// info, sin chips ni panel general, hasta que se toque "Ver panel general".
+async function goToApp(selectorInicial) {
+    document.getElementById('landing-screen').classList.add('hidden');
+    await initDashboard();
+    if (selectorInicial) entrarVistaAislada(selectorInicial);
+    else showView('pipeline', document.getElementById('nav-pipeline'));
+}
+
+// Botón aparte de las fotos de selectores: entra directo al panel general en
+// la vista de Gráficos (números totales del equipo), sin pasar por Pipeline.
+async function verPanelGeneral() {
+    document.getElementById('landing-screen').classList.add('hidden');
+    await initDashboard();
+    showView('charts', document.getElementById('nav-charts'));
+}
+
+async function login() {
+    const email = document.getElementById('login-email').value.trim();
+    const pass  = document.getElementById('login-pass').value;
+    const errEl = document.getElementById('login-error');
+    errEl.style.display = 'none';
+    const { error } = await sb.auth.signInWithPassword({ email, password: pass });
+    if (error) { errEl.textContent = 'Email o contraseña incorrectos'; errEl.style.display = 'block'; return; }
+    showHome();
+}
+
+async function logout() { await sb.auth.signOut(); recargarApp(); }
+
+async function loadProfile() {
+    const { data: { user } } = await sb.auth.getUser();
+    if (!user) return false; // sesión vencida
+    const { data, error } = await sb.from('profiles').select('*').eq('id', user.id).single();
+    if (error) { console.error('Error cargando perfil:', error); return true; }
+    currentProfile = data;
+    return true;
+}
+
+// "historial" no se usa para dibujar nada (solo se copia al reabrir, y ahí se pide
+// aparte), así que no se trae en la carga masiva: es una tabla relacionada menos.
+const BUSQUEDA_SELECT = '*, estado_log(*), candidatos(*), psicotecnicos(*), verificaciones(*), archivos(*)';
+
+// ── Carga liviana ──
+// Traer TODAS las búsquedas con 5 tablas anidadas en una sola consulta terminaba
+// cortada por el timeout de Supabase (y además Supabase devuelve máx. 1000 filas).
+// Ahora: por defecto se traen solo las activas (Proceso/Pausada) y las abiertas en los
+// últimos MESES_RECIENTES meses, en páginas chicas y con timeout propio. El historial
+// completo se pide a mano (botón del aviso) o al descargar el informe.
+const CARGA_PAGINA      = 500;
+const CARGA_TIMEOUT_MS  = 30000;
+const MESES_RECIENTES   = 6;
+let historialCompleto   = false;
+let datosCargados       = false;
+let errorCarga          = null;   // mensaje del último fallo de carga (para el aviso)
+let _cargaEnCurso       = null;   // evita dos cargas completas en paralelo
+
+// ── Resumen del historial completo para los paneles generales ──
+// Estadísticas/Gráficos/Análisis/Informe usan la función busquedas_resumen() de Supabase
+// (ver sql/estadisticas_resumen.sql): todas las búsquedas, con solo los campos que esos
+// paneles necesitan. Si la función no existe todavía, se usan las búsquedas cargadas.
+const VISTAS_PANEL = ['stats', 'charts', 'analisis', 'informe'];
+let resumenPanel = null;     // array de búsquedas livianas (mismo formato que mapRow)
+let resumenError = null;
+async function cargarResumenPanel() {
+    let data, error;
+    try { ({ data, error } = await conTimeout(sb.rpc('busquedas_resumen'))); }
+    catch (e) { error = e; }
+    if (error) {
+        console.warn('busquedas_resumen no disponible:', error);
+        resumenError = /PGRST202|Could not find the function/i.test((error.code || '') + (error.message || ''))
+            ? 'falta crear la función busquedas_resumen en la planilla (sql/estadisticas_resumen.sql)'
+            : mensajeError(error);
+        resumenPanel = null;
+        return false;
+    }
+    resumenError = null;
+    resumenPanel = (data || []).map(mapRow);
+    return true;
+}
+// Fuente de datos de los paneles generales.
+function datosPanel() { return resumenPanel || busquedas; }
+// Después de cualquier cambio, el resumen queda viejo: se vuelve a pedir al abrir un panel.
+function marcarResumenViejo() { resumenPanel = null; }
+
+// Abre un panel general: primero asegura el resumen y después dibuja.
+async function renderPanelGeneral(v) {
+    if (!resumenPanel) {
+        const box = { stats: 'stats-content', informe: 'informe-content' }[v];
+        const el = box && document.getElementById(box);
+        if (el) el.innerHTML = '<span class="tip">Calculando totales…</span>';
+        await cargarResumenPanel();
+    }
+    if (vistaActual() !== v) return; // el usuario ya se fue a otra pestaña
+    renderDataBanner();
+    if (v === 'informe')  renderInforme();
+    if (v === 'stats')    renderStats('general');
+    if (v === 'charts')   { destroyCharts(); renderCharts('general'); }
+    if (v === 'analisis') { destroyCharts(); renderAnalisis(); }
+}
+
+function fechaDesdeRecientes() {
+    const d = new Date(); d.setMonth(d.getMonth() - MESES_RECIENTES);
+    return fechaLocalISO(d);
+}
+
+function conTimeout(q) {
+    if (typeof AbortSignal !== 'undefined' && AbortSignal.timeout) q = q.abortSignal(AbortSignal.timeout(CARGA_TIMEOUT_MS));
+    return q;
+}
+function mensajeError(error) {
+    const m = (error && (error.message || error.code)) || 'error desconocido';
+    if (/abort|timeout|57014/i.test(m + (error?.code || ''))) return 'La consulta tardó demasiado (timeout)';
+    return m;
+}
+
+async function fetchBusquedasPaginado(completo) {
+    const out = [];
+    for (let from = 0; ; from += CARGA_PAGINA) {
+        let q = sb.from('busquedas').select(BUSQUEDA_SELECT);
+        if (!completo) q = q.or(`status.in.(Proceso,Pausada),inicio.gte.${fechaDesdeRecientes()}`); // filtros antes de order/range
+        q = q.order('id', { ascending: false }).range(from, from + CARGA_PAGINA - 1);
+        const { data, error } = await conTimeout(q);
+        if (error) throw error;
+        out.push(...(data || []));
+        if (!data || data.length < CARGA_PAGINA) break;
+    }
+    return out;
+}
+
+// Trae las búsquedas (livianas o el historial completo). Devuelve true si salió bien.
+// Si falla, se conservan los datos que ya había en memoria.
+async function loadDataFull(completo = historialCompleto) {
+    if (_cargaEnCurso) return _cargaEnCurso;
+    _cargaEnCurso = (async () => {
+        try {
+            const rows = await fetchBusquedasPaginado(completo);
+            busquedas = rows.map(mapRow);
+            historialCompleto = completo;
+
+            // El próximo número SEL-xxx sale de las últimas búsquedas creadas, no solo de
+            // las cargadas (con la carga liviana pueden faltar las viejas).
+            const { data: ult } = await conTimeout(sb.from('busquedas').select('numero').order('id', { ascending: false }).limit(50));
+            const nums = [...busquedas, ...(ult || [])].map(b => parseInt((b.numero || '').replace('SEL-', '')) || 0);
+            nroSeq = nums.length ? Math.max(...nums) + 1 : 1;
+
+            // Postulantes sin búsqueda asignada todavía (no vienen embebidos en "busquedas")
+            const { data: sinAsignar, error: errSA } = await conTimeout(sb
+                .from('candidatos').select('*').is('busqueda_id', null).order('id', { ascending: false }));
+            if (errSA) console.error('Error cargando postulantes sin asignar:', errSA);
+            else unassignedCandidatos = sinAsignar || [];
+
+            datosCargados = true;
+            errorCarga = null;
+            return true;
+        } catch (error) {
+            console.error('Error cargando búsquedas:', error);
+            errorCarga = mensajeError(error);
+            toast('Error al cargar datos: ' + errorCarga, true);
+            return false;
+        } finally {
+            _cargaEnCurso = null;
+            renderDataBanner();
+        }
+    })();
+    return _cargaEnCurso;
+}
+
+// Recarga los datos tras guardar un cambio. Si se pasa el id de una búsqueda puntual,
+// solo se vuelve a pedir ESA fila (con sus candidatos/psicotécnicos/etc.).
+// Sin id (o si la búsqueda no se encuentra en memoria), recarga todo.
+async function loadData(scopeId = null) {
+    marcarResumenViejo();
+    if (!scopeId) { await loadDataFull(); return; }
+    const idx = busquedas.findIndex(b => b.id === scopeId);
+    if (idx === -1) { await loadDataFull(); return; }
+    const { data, error } = await conTimeout(sb
+        .from('busquedas')
+        .select(BUSQUEDA_SELECT)
+        .eq('id', scopeId)
+        .maybeSingle());
+    if (error) { console.error('Error recargando búsqueda:', error); toast('Error al recargar: ' + mensajeError(error), true); return; }
+    const i = busquedas.findIndex(b => b.id === scopeId); // pudo cambiar mientras se esperaba
+    if (i === -1) return;
+    if (!data) { busquedas.splice(i, 1); return; } // se borró entretanto
+    busquedas[i] = mapRow(data);
+}
+
+// Aplica en memoria los campos que devolvió un UPDATE de "busquedas" (sin volver a pedir
+// la búsqueda entera con sus tablas relacionadas).
+function aplicarCambiosBusqueda(row) {
+    const b = row && busquedas.find(x => x.id === row.id);
+    if (!b) return false;
+    marcarResumenViejo();
+    Object.assign(b, row, { cp: row.enviado_sector });
+    return true;
+}
+
+// Botón "Actualizar" / "Cargar historial completo" / "Reintentar" del aviso.
+async function recargarDatos(completo = historialCompleto) {
+    marcarResumenViejo();
+    const ok = await loadDataFull(completo);
+    if (!ok) return;
+    await checkAndFinalizeSearches();
+    const vista = vistaActual();
+    if (vista === 'pipeline' || vista === 'choferes') refreshView();
+    else showView(vista, document.getElementById('nav-' + vista));
+    toast(completo ? 'Historial completo cargado ✓' : 'Datos actualizados ✓');
+}
+function vistaActual() {
+    const ids = ['pipeline', 'choferes', 'stats', 'charts', 'analisis', 'informe'];
+    return ids.find(v => document.getElementById('nav-' + v)?.classList.contains('active')) || 'pipeline';
+}
+
+// Aviso arriba de las vistas: qué datos se están viendo y cómo traer más (o reintentar).
+function renderDataBanner() {
+    const el = document.getElementById('data-banner');
+    if (!el) return;
+    if (errorCarga) {
+        el.className = 'data-banner data-banner-error';
+        el.innerHTML = `<i class="fas fa-exclamation-triangle"></i>
+            <span>No se pudieron cargar los datos: <strong>${esc(errorCarga)}</strong>.${datosCargados ? ' Se muestran los últimos datos cargados.' : ''}</span>
+            <button class="btn-sm" onclick="recargarDatos(false)"><i class="fas fa-redo" style="font-size:9px"></i> Reintentar (solo activas)</button>`;
+        return;
+    }
+    if (!datosCargados) { el.className = 'data-banner hidden'; el.innerHTML = ''; return; }
+    el.className = 'data-banner';
+    if (VISTAS_PANEL.includes(vistaActual())) {
+        el.innerHTML = resumenPanel
+            ? `<i class="fas fa-chart-line"></i><span>Totales sobre el <strong>historial completo</strong>: ${resumenPanel.length} búsquedas.</span>
+               <button class="btn-sm" onclick="recargarDatos()"><i class="fas fa-sync-alt" style="font-size:9px"></i> Actualizar</button>`
+            : `<i class="fas fa-info-circle"></i><span>No se pudo traer el resumen completo (${esc(resumenError || 'sin datos')}). Se muestran solo las ${busquedas.length} búsquedas cargadas${historialCompleto ? '' : ' (vista liviana)'}.</span>
+               ${historialCompleto ? '' : '<button class="btn-sm" onclick="recargarDatos(true)">Cargar historial completo</button>'}`;
+        return;
+    }
+    el.innerHTML = historialCompleto
+        ? `<i class="fas fa-database"></i><span>Historial completo cargado · <strong>${busquedas.length}</strong> búsquedas.</span>
+           <button class="btn-sm" onclick="recargarDatos(false)">Volver a vista liviana</button>
+           <button class="btn-sm" onclick="recargarDatos(true)"><i class="fas fa-sync-alt" style="font-size:9px"></i> Actualizar</button>`
+        : `<i class="fas fa-bolt"></i><span>Vista liviana: <strong>${busquedas.length}</strong> búsquedas activas o abiertas en los últimos ${MESES_RECIENTES} meses. Para lo histórico, descargá el informe o cargá todo.</span>
+           <button class="btn-sm" onclick="recargarDatos(false)"><i class="fas fa-sync-alt" style="font-size:9px"></i> Actualizar</button>
+           <button class="btn-sm" onclick="recargarDatos(true)">Cargar historial completo</button>`;
+}
+
+// Busca a qué búsqueda pertenece un candidato/psicotécnico/verificación/comentario/archivo
+// ya cargado en memoria, para poder recargar solo esa búsqueda tras editar el hijo.
+// Devuelve null si no se encuentra (ej: postulante todavía sin asignar) — loadData(null)
+// hace el fallback seguro de recargar todo.
+function findBusquedaId(predicate) {
+    const b = busquedas.find(predicate);
+    return b ? b.id : null;
+}
+function busquedaIdDeCandidato(candId) { return findBusquedaId(b => (b.candidatos || []).some(c => c.id === candId)); }
+
+function mapRow(b) {
+    return {
+        ...b,
+        cp:              b.enviado_sector,   // alias: la columna DB pasó a llamarse enviado_sector
+        historial:       (b.historial   || []).sort((a,x) => a.id - x.id),
+        estado_busqueda: (b.estado_log  || []).sort((a,x) => a.id - x.id),
+        candidatos:      (b.candidatos  || []).sort((a,x) => a.id - x.id),
+        psicotecnicos:   (b.psicotecnicos || []).map(p => ({...p, auth: p.auth_por})).sort((a,x) => a.id - x.id),
+        verificaciones:  (b.verificaciones || []).sort((a,x) => a.id - x.id),
+        archivos:        (b.archivos    || []).sort((a,x) => a.id - x.id),
+    };
+}
+
+// Antes de crear una búsqueda se vuelve a mirar el último número en la base: si otra
+// persona creó una mientras tanto, nroSeq en memoria quedaba viejo y se repetía el SEL-xxx.
+async function nextNro() {
+    const { data } = await sb.from('busquedas').select('numero').order('id', { ascending: false }).limit(20);
+    const max = Math.max(0, ...(data || []).map(b => parseInt((b.numero || '').replace('SEL-', '')) || 0));
+    nroSeq = Math.max(nroSeq, max + 1);
+    return 'SEL-' + String(nroSeq++).padStart(3, '0');
+}
+
+async function checkAndFinalizeSearches() {
+    // Días hábiles trabajados: desde el ingreso hasta la baja (si la hubo) o hasta hoy.
+    // Si no se considera la baja, alguien que ingresó y se fue a los pocos días
+    // igual se termina marcando Finalizada por el solo hecho de que pasó tiempo.
+    const toFinalize = busquedas.filter(b =>
+        b.status === 'Cerrada' && b.ingreso && daysDiff(b.ingreso, b.fecha_baja || null) >= 90
+    );
+    if (toFinalize.length === 0) return;
+    // En paralelo (antes era uno por uno, esperando cada UPDATE antes de mostrar nada).
+    await Promise.all(toFinalize.map(async b => {
+        const { error } = await sb.from('busquedas').update({ status: 'Finalizada' }).eq('id', b.id);
+        if (!error) b.status = 'Finalizada';
+    }));
+}
+
+async function initDashboard() {
+    document.getElementById('landing-screen').classList.add('hidden');
+    document.getElementById('login-screen').classList.add('hidden');
+    // Los datos se bajan una sola vez: volver a la landing y entrar a otro selector
+    // ya no repite la descarga completa (para refrescar está el botón "Actualizar").
+    if (!datosCargados) {
+        document.getElementById('loading-screen').classList.remove('hidden');
+        const sesionOk = await loadProfile();
+        if (!sesionOk) { recargarApp(); return; } // sesión vencida → vuelve al login
+        const ok = await loadDataFull();
+        if (ok) await checkAndFinalizeSearches();
+        document.getElementById('loading-screen').classList.add('hidden');
+    }
+    document.getElementById('app').classList.remove('hidden');
+    const esAdmin = isAdmin();
+    const nombre = esAdmin ? '🔑 ' + (currentProfile?.nombre || 'Administrador') : '👤 ' + (currentProfile?.nombre || 'Selector');
+    document.getElementById('topnav-nombre').textContent = nombre;
+    document.getElementById('topnav-rol').textContent = esAdmin ? 'admin' : 'selector';
+    // Solo reinicia el estado de filtros — todavía no renderiza ninguna vista.
+    // Quien llama a initDashboard() decide qué mostrar primero (showView /
+    // entrarVistaAislada / verPanelGeneral): así evitamos armar de arriba la
+    // tabla completa del Pipeline con TODAS las búsquedas del equipo cuando
+    // el destino real es otro (ej: entrar directo a Gráficos quedaba tildado
+    // porque de paso se armaba el Pipeline entero, aunque no se llegara a ver).
+    currentCategoria = 'general';
+    filteredIds = null;
+    vistaAislada = false;
+    selectorFiltroActivo = '';
+    resetPaginado();
+    renderSelectorChips();
+    aplicarVisibilidadPanelGeneral();
+    renderDataBanner();
+}
+
+async function initApp() {
+    const { data: { session } } = await sb.auth.getSession();
+    if (session) showHome();
+}
+initApp();
+
+</script>
+
+<script>
+// ══════════════════════════════════════════════
+//  RENDER.JS — todo lo que dibuja pantalla a partir de `busquedas`:
+//  tabla del Pipeline, tarjetas de Choferes y Ayudantes, KPIs y filtros.
+// ══════════════════════════════════════════════
+function demoraClass(dias, nivel) {
+    const lim = DEMORA_LIMITE[nivel] || 15;
+    if (dias <= lim * 0.6) return 'demora-ok';
+    if (dias <= lim) return 'demora-warn';
+    return 'demora-danger';
+}
+function motivoClass(m) {
+    if (m === 'Expansión') return 'motivo-expansion';
+    if (m === 'Rotación') return 'motivo-rotacion';
+    if (m === 'SOV') return 'motivo-sov';
+    return 'motivo-pdf';
+}
+function psicoClass(r) {
+    if (r === 'Apto') return 'res-apto';
+    if (r === 'Apto con observaciones') return 'res-obs';
+    if (r === 'Apto con reservas') return 'res-reservas';
+    return 'res-noapto';
+}
+function verifClass(r) {
+    if (r === 'OK' || r === 'Apto') return 'res-apto';
+    if (r === 'Observado') return 'res-reservas';
+    if (r === 'No Apto' || r === 'Rechazado') return 'res-noapto';
+    return 'res-obs';
+}
+
+// Bloque de psicotécnicos, reutilizado en la tabla Pipeline y en la ficha de Choferes/Ayudantes.
+function renderPsicoBlock(b, isLocked) {
+    const psicoHtml = b.psicotecnicos.length > 0
+        ? b.psicotecnicos.map(p => `
+            <div class="psico-item">
+                <span class="psico-nombre">${esc(p.nombre)}</span>
+                <span>
+                    <span class="psico-result ${psicoClass(p.resultado)}">${esc(p.resultado)}</span>
+                    ${p.selector_psico ? `<span class="psico-quien"><i class="fas fa-user" style="font-size:8px"></i> Realizó: <strong>${esc(p.selector_psico)}</strong></span>` : ''}
+                    ${p.realizado_por ? `<span class="psico-quien">Evaluador: ${esc(p.realizado_por)}</span>` : ''}
+                    ${p.auth ? `<span class="psico-quien">Auth: ${esc(p.auth)}</span>` : ''}
+                    ${!isLocked ? `<button onclick="removePsico(${p.id})" style="background:none;border:none;color:#ccc;cursor:pointer;font-size:9px">✕</button>` : ''}
+                </span>
+            </div>`).join('')
+        : `<span class="tip">Sin psicotécnicos</span>`;
+    return `
+    <details>
+        <summary><i class="fas fa-chevron-right"></i> Psicotécnicos (${b.psicotecnicos.length})</summary>
+        <div style="padding-top:5px" class="cell-scroll">
+            ${psicoHtml}
+            ${!isLocked ? `<button class="btn-sm" style="margin-top:5px" onclick="openPsicoModal(${b.id})"><i class="fas fa-plus" style="font-size:8px"></i> Agregar</button>` : ''}
+        </div>
+    </details>`;
+}
+
+// Bloque de verificaciones (incluye Nosis), reutilizado en la tabla Pipeline y en la ficha de Choferes/Ayudantes.
+function renderVerifBlock(b, isLocked) {
+    const verifHtml = b.verificaciones.length > 0
+        ? b.verificaciones.map(v => {
+            const enCurso = verifEnCurso(v.resultado);
+            let counterHtml = '';
+            if (v.fecha_inicio) {
+                const d = enCurso ? daysDiff(v.fecha_inicio) : daysDiff(v.fecha_inicio, v.fecha_fin || null);
+                counterHtml = `<span class="verif-counter ${enCurso ? 'verif-counter-run' : 'verif-counter-done'}" title="${enCurso ? 'En curso desde ' + v.fecha_inicio : 'Resuelto en ' + d + ' días háb. (' + v.fecha_inicio + ' → ' + (v.fecha_fin || '—') + ')'}">
+                    <i class="fas fa-${enCurso ? 'hourglass-half' : 'flag-checkered'}" style="font-size:8px"></i> ${d}hd
+                </span>`;
+            }
+            return `
+            <div class="psico-item">
+                <span class="psico-nombre">${esc(v.tipo)}</span>
+                <span style="text-align:right">
+                    ${isLocked
+                        ? `<span class="psico-result ${verifClass(v.resultado)}">${esc(v.resultado)}</span>`
+                        : `<select class="inline-select" style="font-size:11px" onchange="updateVerifEstado(${v.id},this.value)">
+                            ${['Pendiente','En proceso','OK','Observado','No Apto'].map(o => `<option value="${o}" ${v.resultado === o ? 'selected' : ''}>${o === 'OK' ? 'OK / Apto' : o}</option>`).join('')}
+                           </select>`}
+                    ${counterHtml ? `<span style="display:block">${counterHtml}</span>` : ''}
+                    ${v.selector_verif ? `<span class="psico-quien"><i class="fas fa-user" style="font-size:8px"></i> Realizó: <strong>${esc(v.selector_verif)}</strong></span>` : ''}
+                    ${v.observaciones ? `<span class="psico-quien">Obs: ${esc(v.observaciones)}</span>` : ''}
+                    ${!isLocked ? `<button onclick="removeVerif(${v.id})" style="background:none;border:none;color:#ccc;cursor:pointer;font-size:9px">✕</button>` : ''}
+                </span>
+            </div>`;
+        }).join('')
+        : `<span class="tip">Sin verificaciones</span>`;
+    return `
+    <details>
+        <summary><i class="fas fa-chevron-right"></i> Verificaciones / Nosis (${b.verificaciones.length})</summary>
+        <div style="padding-top:5px" class="cell-scroll">
+            ${verifHtml}
+            ${!isLocked ? `<button class="btn-sm" style="margin-top:5px" onclick="openVerifModal(${b.id})"><i class="fas fa-plus" style="font-size:8px"></i> Agregar</button>` : ''}
+        </div>
+    </details>`;
+}
+function tagClass(s) {
+    if (s === 'Proceso') return 'tag-proceso';
+    if (s === 'Cerrada') return 'tag-cerrada';
+    if (s === 'Sustituida') return 'tag-sustituida';
+    if (s === 'Finalizada') return 'tag-finalizada';
+    return 'tag-pausada';
+}
+function fmtMoney(n) {
+    if (!n || n === 0) return '$ —';
+    return '$ ' + new Intl.NumberFormat('es-AR', { maximumFractionDigits: 0 }).format(n);
+}
+
+// ══════════════════════════════════════════════
+//  CATEGORÍA: explícita (columna) o inferida por el puesto
+//  (chofer / ayudante caen en la pestaña "Choferes y Ayudantes")
+// ══════════════════════════════════════════════
+function catOf(b) {
+    if (b.categoria === 'choferes' || b.categoria === 'general') return b.categoria;
+    const p = (b.puesto || '').toLowerCase();
+    if (/chofer|ayudante/.test(p)) return 'choferes';
+    return 'general';
+}
+
+// ══════════════════════════════════════════════
+//  ¿La búsqueda pertenece a la vista actual?
+//  Pipeline (currentCategoria === 'general') muestra TODAS las búsquedas.
+//  Choferes y Ayudantes muestra solo las de esa categoría.
+// ══════════════════════════════════════════════
+function inCategoria(b) {
+    if (currentCategoria === 'general') return true;
+    return catOf(b) === currentCategoria;
+}
+
+// ══════════════════════════════════════════════
+//  RENDER DISPATCH: pipeline (tabla) vs choferes (fichas)
+// ══════════════════════════════════════════════
+function refreshView() {
+    // Los filtros se recalculan siempre antes de dibujar (es barato): así las búsquedas
+    // creadas/reabiertas después de filtrar también aparecen, y la vista aislada de un
+    // selector nunca muestra de golpe todo el equipo sin filtrar.
+    filteredIds = computeFilteredIds();
+    if (currentCategoria === 'choferes') { renderFichas(); }
+    else { renderTable(); }
+}
+
+// Después de editar UNA búsqueda: redibuja solo su fila en vez de la tabla entera
+// (antes cada cambio volvía a armar todas las filas y la pantalla se tildaba).
+function refreshBusqueda(id) {
+    if (!id || currentCategoria !== 'general') { refreshView(); return; }
+    filteredIds = computeFilteredIds();
+    const row = document.getElementById('row-' + id);
+    const b = busquedas.find(x => x.id === id);
+    if (!row || !b || !filteredIds.has(id)) { renderTable(); return; }
+    const tpl = document.createElement('template');
+    tpl.innerHTML = renderRow(b).trim();
+    row.replaceWith(tpl.content.firstElementChild);
+    renderKPIs();
+}
+
+// ── Paginado: se dibujan de a tandas para no armar cientos de filas de una ──
+const PIPELINE_PAGINA = 25;
+const FICHAS_PAGINA   = 15;
+let pipelineVisibles = PIPELINE_PAGINA;
+let fichasVisibles   = FICHAS_PAGINA;
+function resetPaginado() { pipelineVisibles = PIPELINE_PAGINA; fichasVisibles = FICHAS_PAGINA; }
+function mostrarMas(cual, todas) {
+    if (cual === 'fichas') fichasVisibles = todas ? Infinity : fichasVisibles + FICHAS_PAGINA;
+    else pipelineVisibles = todas ? Infinity : pipelineVisibles + PIPELINE_PAGINA;
+    refreshView();
+}
+function mostrarMasHtml(cual, visibles, total) {
+    if (visibles >= total) return '';
+    const paso = cual === 'fichas' ? FICHAS_PAGINA : PIPELINE_PAGINA;
+    return `<div class="mostrar-mas">Mostrando ${visibles} de ${total}
+        <button class="btn-sm" onclick="mostrarMas('${cual}')">Mostrar ${Math.min(paso, total - visibles)} más</button>
+        <button class="btn-sm" onclick="mostrarMas('${cual}', true)" title="Puede tardar con muchas búsquedas">Mostrar todas</button></div>`;
+}
+
+// ══════════════════════════════════════════════
+//  RENDER TABLE
+// ══════════════════════════════════════════════
+function isLockedBusqueda(b) {
+    return (b.status === 'Cerrada' || b.status === 'Finalizada' || b.status === 'Sustituida') && !isAdmin();
+}
+
+function renderTable() {
+    const body = document.getElementById('table-body');
+    const base = busquedas.filter(inCategoria);
+    const list = filteredIds ? base.filter(b => filteredIds.has(b.id)) : base;
+    const visibles = list.slice(0, pipelineVisibles);
+
+    body.innerHTML = visibles.length
+        ? visibles.map(renderRow).join('')
+        : `<tr><td colspan="8"><span class="tip">No hay búsquedas para estos filtros.</span></td></tr>`;
+    const mas = mostrarMasHtml('pipeline', visibles.length, list.length);
+    if (mas) body.insertAdjacentHTML('beforeend', `<tr class="row-mostrar-mas"><td colspan="8">${mas}</td></tr>`);
+    renderKPIs();
+    updateDeptoFilter();
+}
+
+// HTML de una fila del Pipeline (se usa al dibujar la tabla y al refrescar una sola fila).
+function renderRow(b) {
+        const isLocked = isLockedBusqueda(b);
+        const diasEnEmpresa = b.ingreso ? daysDiff(b.ingreso, b.fecha_baja || null) : 0;
+        const cantComentarios = (b.estado_busqueda || []).length;
+
+        // CANDIDATOS
+        const candHtml = b.candidatos.length > 0
+            ? b.candidatos.map(c => {
+                let tlHtml = '';
+                if (c.fecha_envio) {
+                    if (c.estado === 'Enviado') {
+                        const dRaw = daysDiff(c.fecha_envio);
+                        const descuento = c.demora_descuento_dias || 0;
+                        const d = Math.max(0, dRaw - descuento);
+                        const vencido = d >= ALERTA_SECTOR_LIMITE_HD;
+                        tlHtml = `<div class="cand-timeline">
+                            <span class="cand-tl-dot cand-tl-dot-blue"></span>
+                            <div class="cand-tl-line"></div>
+                            <span class="cand-tl-badge ${vencido ? 'cand-tl-badge-alerta' : 'cand-tl-badge-wait'}">${vencido ? '⚠' : '⏳'} ${d === 0 ? 'Hoy' : d + 'hd esperando'}${descuento > 0 ? ` <span class="cand-tl-desc" title="${esc(c.demora_descuento_motivo)}">(-${descuento}hd descontado)</span>` : ''}</span>
+                            <div class="cand-tl-line"></div>
+                            <span class="cand-tl-dot cand-tl-dot-green" style="opacity:.3"></span>
+                        </div>
+                        ${vencido && !isLocked ? `<button class="btn-sm" style="margin-top:4px" onclick="reabrirPorDemora(${b.id})" title="Pasaron ${d}hd desde que se envió al área sin respuesta"><i class="fas fa-redo" style="font-size:8px"></i> +${ALERTA_SECTOR_LIMITE_HD}hd sin respuesta · Reabrir con contador en 0</button>` : ''}
+                        ${!isLocked ? `
+                        <details class="cand-justificar">
+                            <summary><i class="fas fa-comment-medical" style="font-size:9px"></i> ${descuento > 0 ? `Demora justificada: -${descuento}hd` : 'Justificar demora (descontar días que no dependen del equipo)'}</summary>
+                            <div style="display:flex;gap:4px;align-items:center;margin-top:5px;flex-wrap:wrap">
+                                <input type="number" min="0" class="inline-input" style="width:50px;border:1px solid var(--border);background:#fff" id="justif-dias-${c.id}" value="${descuento || 0}">
+                                <span style="font-size:10px;color:var(--muted)">hd a descontar</span>
+                            </div>
+                            <input type="text" class="inline-input" style="border:1px solid var(--border);background:#fff;margin-top:4px;width:100%" id="justif-motivo-${c.id}" placeholder="Motivo (ej: candidato de licencia, feriado)" value="${esc(c.demora_descuento_motivo)}">
+                            <button class="btn-sm" style="margin-top:5px" onclick="guardarJustificacion(${c.id})">Guardar</button>
+                        </details>` : (descuento > 0 ? `<div class="tip" style="font-size:10px;margin-top:3px">Demora justificada: -${descuento}hd (${esc(c.demora_descuento_motivo || 'sin motivo')})</div>` : '')}`;
+                    } else if (c.estado === 'Entrevista' && c.fecha_entrevista) {
+                        const d = daysDiff(c.fecha_envio, c.fecha_entrevista);
+                        tlHtml = `<div class="cand-timeline">
+                            <span class="cand-tl-dot cand-tl-dot-blue"></span>
+                            <div class="cand-tl-line"></div>
+                            <span class="cand-tl-badge cand-tl-badge-done">✓ ${d === 0 ? 'mismo día' : d + 'hd hasta entrevista'}</span>
+                            <div class="cand-tl-line"></div>
+                            <span class="cand-tl-dot cand-tl-dot-green"></span>
+                        </div>`;
+                    } else if (c.estado === 'Rechazado' && c.fecha_rechazo) {
+                        const d = daysDiff(c.fecha_envio, c.fecha_rechazo);
+                        tlHtml = `<div class="cand-timeline">
+                            <span class="cand-tl-dot cand-tl-dot-blue"></span>
+                            <div class="cand-tl-line"></div>
+                            <span class="cand-tl-badge cand-tl-badge-rejected">✗ ${d === 0 ? 'mismo día' : d + 'hd hasta rechazo'}</span>
+                            <div class="cand-tl-line"></div>
+                            <span class="cand-tl-dot cand-tl-dot-red"></span>
+                        </div>`;
+                    } else if (c.estado === 'Baja' && c.fecha_rechazo) {
+                        const d = daysDiff(c.fecha_envio, c.fecha_rechazo);
+                        tlHtml = `<div class="cand-timeline">
+                            <span class="cand-tl-dot cand-tl-dot-blue"></span>
+                            <div class="cand-tl-line"></div>
+                            <span class="cand-tl-badge" style="background:#fef3c7;color:#92400e">↩ ${d === 0 ? 'mismo día' : d + 'hd hasta baja'}</span>
+                            <div class="cand-tl-line"></div>
+                            <span class="cand-tl-dot" style="background:#f59e0b"></span>
+                        </div>`;
+                    }
+                }
+
+                let fechasHtml = '';
+                if (!isLocked) {
+                    fechasHtml = `
+                    <div class="cand-fecha-row">
+                        <span class="cand-fecha-lbl">Enviado</span>
+                        <input type="date" class="inline-input" style="font-size:11px" value="${c.fecha_envio || ''}" onchange="updateCandFecha(${c.id},'fecha_envio',this.value)">
+                    </div>`;
+                    if (c.estado === 'Entrevista') {
+                        fechasHtml += `
+                        <div class="cand-fecha-row">
+                            <span class="cand-fecha-lbl">Entrevistado</span>
+                            <input type="date" class="inline-input" style="font-size:11px" value="${c.fecha_entrevista || ''}" onchange="updateCandFecha(${c.id},'fecha_entrevista',this.value)">
+                        </div>`;
+                    }
+                    if (c.estado === 'Rechazado') {
+                        fechasHtml += `
+                        <div class="cand-fecha-row">
+                            <span class="cand-fecha-lbl">Rechazado</span>
+                            <input type="date" class="inline-input" style="font-size:11px" value="${c.fecha_rechazo || ''}" onchange="updateCandFecha(${c.id},'fecha_rechazo',this.value)">
+                        </div>`;
+                    }
+                    if (c.estado === 'Baja') {
+                        fechasHtml += `
+                        <div class="cand-fecha-row">
+                            <span class="cand-fecha-lbl">Se bajó</span>
+                            <input type="date" class="inline-input" style="font-size:11px" value="${c.fecha_rechazo || ''}" onchange="updateCandFecha(${c.id},'fecha_rechazo',this.value)">
+                        </div>`;
+                    }
+                    if (c.estado === 'Oferta') {
+                        fechasHtml += b.decision_sector
+                            ? `<div class="cand-fecha-row"><span class="cand-fecha-lbl" style="color:var(--green)"><i class="fas fa-check"></i> Decisión del sector: ${fmtFechaCorta(b.decision_sector)}</span></div>`
+                            : `<button class="btn-sm" style="margin-top:4px" onclick="updateField(${b.id},'decision_sector','${today()}')" title="Marca hoy como la fecha de 'Decisión del sector' de la búsqueda, para que el contador de demora la use"><i class="fas fa-check" style="font-size:8px"></i> Cerrado (marcar decisión del sector)</button>`;
+                    }
+                }
+
+                return `<div class="cand-item">
+                    <div class="cand-nombre">${esc(c.nombre)}</div>
+                    ${isLocked ? `<div style="font-size:11px;color:var(--muted)">${esc(c.estado)}</div>` : `
+                    <select class="inline-select" style="margin-top:3px;font-size:12px" onchange="updateCandEstado(${c.id},this.value)">
+                        <option value="Enviado" ${c.estado === 'Enviado' ? 'selected' : ''}>✉ Enviado al área</option>
+                        <option value="Entrevista" ${c.estado === 'Entrevista' ? 'selected' : ''}>🤝 En entrevista</option>
+                        <option value="Oferta" ${c.estado === 'Oferta' ? 'selected' : ''}>📄 Con oferta</option>
+                        <option value="Baja" ${c.estado === 'Baja' ? 'selected' : ''}>↩ Se bajó</option>
+                        <option value="Rechazado" ${c.estado === 'Rechazado' ? 'selected' : ''}>✗ Rechazado</option>
+                    </select>
+                    <button onclick="removeCand(${c.id})" style="position:absolute;top:4px;right:6px;background:none;border:none;cursor:pointer;color:#bbb;font-size:11px">✕</button>`}
+                    ${fechasHtml}
+                    ${tlHtml}
+                </div>`;
+            }).join('')
+            : `<span class="tip">Sin candidatos enviados</span>`;
+
+        // ARCHIVOS
+        const archivosHtml = b.archivos.length > 0
+            ? b.archivos.map(a => `
+                <div class="pdf-item">
+                    <span class="pdf-item-name" onclick="abrirPDF('${a.url}')"><i class="fas fa-file-pdf" style="font-size:10px"></i> ${esc(a.nombre)}</span>
+                    ${!isLocked ? `<button onclick="eliminarPDF(${a.id},'${a.url}')" style="background:none;border:none;color:#ccc;cursor:pointer;font-size:10px">✕</button>` : ''}
+                </div>`).join('')
+            : `<span class="tip">Sin archivos</span>`;
+
+        // PERMANENCIA
+        let permHtml = '';
+        if (b.ingreso) {
+            const milestone = diasEnEmpresa >= 130 ? '🏆 6 meses' : diasEnEmpresa >= 65 ? '✓ 3 meses' : diasEnEmpresa >= 22 ? '📌 1 mes' : '';
+            permHtml = `<div class="perm-box">
+                <div class="perm-box-num">${diasEnEmpresa}</div>
+                <div class="perm-box-lbl">${b.fecha_baja ? 'Días háb. hasta la baja' : 'Días háb. trabajando en empresa'}</div>
+                ${milestone ? `<div class="perm-box-milestone">${milestone}</div>` : ''}
+            </div>`;
+        }
+
+        // ESTADO DE BÚSQUEDA
+        const estadoEntriesHtml = (b.estado_busqueda || []).length === 0
+            ? `<span class="tip">Sin comentarios</span>`
+            : b.estado_busqueda.map((e, idx) => `
+                <div class="estado-entry">
+                    <span class="d-badge">D${idx + 1}</span>
+                    <div class="estado-entry-body">
+                        <div class="estado-entry-text">${esc(e.texto)}</div>
+                        <div class="estado-entry-meta">
+                            <i class="fas fa-clock" style="font-size:9px"></i>
+                            ${daysDiff(e.fecha) === 0 ? 'Hoy' : 'hace ' + daysDiff(e.fecha) + 'hd'} · ${esc(e.fecha)}
+                            ${isAdmin() ? `<button onclick="removeEstadoEntry(${e.id})" style="background:none;border:none;color:#ccc;cursor:pointer;font-size:10px;margin-left:4px" title="Solo admin">✕</button>` : ''}
+                        </div>
+                    </div>
+                </div>`).join('');
+
+        const estadoHtml = `
+            <div class="section-hdr">Estado de búsqueda</div>
+            ${cantComentarios > 0 ? `
+            <button class="estado-toggle" onclick="toggleComentarios(${b.id}, this)">
+                <i class="fas fa-chevron-right" id="est-icon-${b.id}" style="font-size:8px;transition:transform .2s"></i>
+                ${cantComentarios} comentario${cantComentarios !== 1 ? 's' : ''}
+            </button>
+            <div class="estado-log cell-scroll" id="est-log-${b.id}" style="max-height:130px;display:none;margin-top:5px">
+                ${estadoEntriesHtml}
+            </div>` : `<span class="tip" style="font-size:11px">Sin comentarios aún</span>`}
+            ${!isLocked ? `
+            <div class="estado-add-row">
+                <input class="estado-add-input" id="estado-input-${b.id}" placeholder="Agregar comentario…" onkeydown="if(event.key==='Enter')addEstadoEntry(${b.id})">
+                <button class="estado-add-btn" onclick="addEstadoEntry(${b.id})"><i class="fas fa-plus" style="font-size:10px"></i></button>
+            </div>` : ''}`;
+
+        const reopenedTag = b.reopened_from
+            ? `<div style="margin-top:3px;font-size:10px;color:var(--blue);font-weight:600"><i class="fas fa-redo" style="font-size:8px"></i> Reapertura de ${esc(b.reopened_from)}</div>`
+            : '';
+        const reabiertaBadge = b.reopened_from
+            ? `<span class="tag tag-reabierta" title="Esta búsqueda reemplaza a ${esc(b.reopened_from)}"><i class="fas fa-redo" style="font-size:9px"></i> Reabierta</span>`
+            : '';
+
+        return `
+        <tr id="row-${b.id}" class="${isLocked ? 'row-locked' : ''} ${b.reopened_from ? 'row-reabierta' : ''}">
+            <td>
+                <div style="font-family:'DM Mono',monospace;font-size:11px;font-weight:500;color:var(--muted)">${esc(b.numero)}</div>
+                <span class="motivo-chip ${motivoClass(b.motivo)}">${esc(b.motivo)}</span>
+                <div style="margin-top:5px;display:flex;align-items:center;gap:5px;flex-wrap:wrap">
+                    <span class="tag ${tagClass(b.status)}">${esc(b.status)}</span>
+                    ${reabiertaBadge}
+                </div>
+                <div style="margin-top:4px;font-size:11px;color:var(--muted)">Inicio: ${b.inicio}</div>
+                <div style="margin-top:3px;font-size:11px;color:var(--muted);display:flex;align-items:center;gap:4px">
+                    <span style="font-weight:700">Enviado al sector:</span>
+                    ${isLocked
+                        ? `<strong>${b.cp || '—'}</strong>`
+                        : `<input type="date" class="inline-input" value="${b.cp || ''}" onchange="updateField(${b.id},'enviado_sector',this.value)" style="font-size:11px;width:auto" title="Al completar esta fecha se frena el contador principal">`}
+                </div>
+                <div style="margin-top:3px;font-size:11px;color:var(--muted);display:flex;align-items:center;gap:4px">
+                    <span style="font-weight:700">Decisión del sector:</span>
+                    ${isLocked
+                        ? `<strong>${b.decision_sector || '—'}</strong>`
+                        : `<input type="date" class="inline-input" value="${b.decision_sector || ''}" onchange="updateField(${b.id},'decision_sector',this.value)" style="font-size:11px;width:auto" title="Fecha en que el sector decidió (aprobó/rechazó), distinta de la fecha de ingreso">`}
+                </div>
+                ${reopenedTag}
+            </td>
+            <td>
+                ${isLocked
+                    ? `<div style="font-weight:700;font-size:13px">${esc(b.puesto)}</div>`
+                    : `<input class="inline-input" value="${esc(b.puesto)}" placeholder="Puesto/Cargo" onchange="updateField(${b.id},'puesto',this.value)" style="font-weight:700;font-size:13px;width:100%">`}
+                <div style="font-size:11px;color:var(--muted);margin-top:2px">${esc(b.depto)} · <span style="padding:1px 5px;border-radius:3px;background:${b.tipo === 'Staff' ? '#cfe2ff' : '#d1e7dd'};color:${b.tipo === 'Staff' ? '#0a367a' : '#0a3622'};font-weight:700">${esc(b.tipo)}</span></div>
+                <div style="margin-top:6px;font-size:12px">
+                    Selector:
+                    ${isLocked ? `<strong>${esc(b.selector)}</strong>` : `<select class="inline-select" onchange="updateField(${b.id},'selector',this.value)">${SELECTORES.map(s => `<option ${b.selector === s ? 'selected' : ''}>${s}</option>`).join('')}</select>`}
+                </div>
+                <div style="margin-top:4px;font-size:12px;display:flex;align-items:center;gap:4px">
+                    <span style="color:var(--muted)">Nivel:</span>
+                    ${isLocked
+                        ? `<strong>${esc(b.nivel)}</strong>`
+                        : `<input class="inline-input" value="${esc(b.nivel)}" placeholder="Nivel del cargo…" list="nivel-datalist-inline" onchange="updateField(${b.id},'nivel',this.value)" style="font-size:12px;font-weight:600;flex:1">`}
+                </div>
+                <div style="margin-top:6px;font-size:12px">
+                    <span style="color:var(--muted)">Herramientas:</span>
+                    ${(() => {
+                        const sel = (b.herramientas || '').split(',').map(s => s.trim()).filter(Boolean);
+                        if (isLocked) {
+                            return sel.length ? `<div style="margin-top:3px;display:flex;gap:4px;flex-wrap:wrap">${sel.map(h => `<span class="ubic-pill">${h}</span>`).join('')}</div>` : `<span class="tip" style="font-size:11px"> ninguna</span>`;
+                        }
+                        return `<div style="margin-top:3px;display:flex;gap:8px;flex-wrap:wrap">${HERRAMIENTAS.map(h => `<label style="display:inline-flex;align-items:center;gap:3px;font-size:11px;cursor:pointer"><input type="checkbox" ${sel.includes(h) ? 'checked' : ''} onchange="toggleHerramienta(${b.id},'${h}',this.checked)">${h}</label>`).join('')}</div>`;
+                    })()}
+                </div>
+            </td>
+            <td>
+                ${isLocked
+                    ? `<div style="font-weight:700;font-size:13px;color:var(--green)">${fmtMoney(b.sueldo)}</div>`
+                    : `<div style="display:flex;align-items:center;gap:3px;margin-bottom:2px">
+                           <span style="font-weight:700;font-size:13px;color:var(--green);flex-shrink:0">$</span>
+                           <input class="inline-input" type="number" value="${b.sueldo || ''}" placeholder="Monto ARS…" onchange="updateField(${b.id},'sueldo',parseFloat(this.value)||0)" style="font-weight:700;font-size:13px;color:var(--green);width:100%">
+                       </div>`}
+                ${isLocked
+                    ? `<div style="font-size:11px;font-weight:700;background:#ece9e3;border-radius:4px;padding:2px 6px;display:inline-block;margin-top:2px">${esc(b.jornada || '—')}</div>`
+                    : `<input class="inline-input" value="${esc(b.jornada)}" placeholder="Jornada…" onchange="updateField(${b.id},'jornada',this.value)" style="font-size:12px;font-weight:700;background:#ece9e3;border-radius:4px;padding:2px 6px;width:100%;margin-top:2px">`}
+                <div><span class="ubic-pill">📍 ${esc(b.ubicacion)}</span></div>
+            </td>
+            <td>
+                ${estadoHtml}
+                <div class="sep"></div>
+                ${renderPsicoBlock(b, isLocked)}
+                ${renderVerifBlock(b, isLocked)}
+            </td>
+            <td>
+                <div class="section-hdr">Candidatos enviados al área</div>
+                <div class="cand-count" style="margin-bottom:5px">Total: <strong>${b.candidatos.length}</strong></div>
+                <div class="cell-scroll">${candHtml}</div>
+                ${!isLocked ? `<button class="btn-sm" style="margin-top:6px" onclick="openCandModal(${b.id})"><i class="fas fa-user-plus" style="font-size:8px"></i> Agregar</button>` : ''}
+            </td>
+            <td>
+                <div class="section-hdr" style="margin-bottom:3px">Archivos PDF</div>
+                <div class="cell-scroll" style="max-height:44px">${archivosHtml}</div>
+                ${!isLocked ? `
+                <label class="pdf-upload-btn">
+                    <i class="fas fa-upload" style="font-size:10px"></i> Subir PDF
+                    <input type="file" accept=".pdf,.doc,.docx" class="pdf-file-input" onchange="subirPDF(${b.id},this)">
+                </label>` : ''}
+            </td>
+            <td>
+                <div class="section-hdr">Candidato que ingresó</div>
+                ${isLocked
+                    ? `<div style="font-weight:700;color:var(--green)">${esc(b.ingreso_nombre || '—')}</div><div style="font-size:11px;color:var(--muted)">${b.ingreso || ''}</div>`
+                    : `<input class="inline-input" value="${esc(b.ingreso_nombre)}" placeholder="Nombre del ingresado" onchange="updateField(${b.id},'ingreso_nombre',this.value)" style="font-weight:700;color:var(--green)">
+                    <div style="margin-top:5px">
+                        <label style="font-size:11px;color:var(--muted)">Fecha de ingreso</label>
+                        <input type="date" class="inline-input" value="${b.ingreso || ''}" onchange="updateField(${b.id},'ingreso',this.value)">
+                    </div>
+                    <div style="margin-top:5px">
+                        <label style="font-size:11px;color:var(--muted)">Fecha de baja <span style="font-style:italic">(si dejó la empresa)</span></label>
+                        <input type="date" class="inline-input" value="${b.fecha_baja || ''}" onchange="updateField(${b.id},'fecha_baja',this.value)">
+                    </div>`}
+                ${permHtml}
+            </td>
+            <td style="vertical-align:middle">
+                ${renderDemoraBreakdown(b)}
+                <div class="sep" style="margin:8px 0"></div>
+                <div style="display:flex;flex-direction:column;gap:4px;align-items:flex-end">
+                    ${isLocked
+                        ? `<span class="tag ${tagClass(b.status)}">${esc(b.status)}</span>`
+                        : `<select class="inline-select" onchange="updateField(${b.id},'status',this.value)">
+                            ${['Proceso', 'Cerrada', 'Pausada', 'Finalizada', 'Sustituida'].map(s => `<option ${b.status === s ? 'selected' : ''}>${s}</option>`).join('')}
+                           </select>`}
+                    ${(b.status === 'Cerrada' || b.status === 'Finalizada') ? `<button class="btn-sm" style="font-size:11px" onclick="reabrir(${b.id})"><i class="fas fa-redo" style="font-size:8px"></i> Reabrir</button>` : ''}
+                    ${b.status === 'Proceso' ? `<button class="btn-sm" style="font-size:11px" onclick="reabrirContinuarConteo(${b.id})" title="Crea una búsqueda nueva pero mantiene la fecha de inicio, así el Total Proceso sigue sumando"><i class="fas fa-redo" style="font-size:8px"></i> Reabrir (sigue el conteo)</button>` : ''}
+                    ${isAdmin() ? `<button class="btn-sm btn-danger" onclick="eliminar(${b.id})"><i class="fas fa-trash" style="font-size:8px"></i></button>` : ''}
+                </div>
+            </td>
+        </tr>`;
+}
+
+// ══════════════════════════════════════════════
+//  RENDER FICHAS (Choferes y Ayudantes) — tarjetas
+// ══════════════════════════════════════════════
+function fmtFechaCorta(iso) {
+    if (!iso) return '';
+    const [y, m, d] = iso.split('-');
+    return `${d}/${m}`;
+}
+
+// Límites del selector de fecha de nacimiento: entre 80 y 16 años atrás desde hoy.
+// Evita cargas erróneas (años tipeados a mano, siglos equivocados, fechas futuras).
+function fechaNacMin() {
+    const d = new Date(); d.setFullYear(d.getFullYear() - 80);
+    return d.toISOString().slice(0, 10);
+}
+function fechaNacMax() {
+    const d = new Date(); d.setFullYear(d.getFullYear() - 16);
+    return d.toISOString().slice(0, 10);
+}
+
+function buildFichaTableHtml(c, b) {
+    const isLocked = (b.status === 'Cerrada' || b.status === 'Finalizada' || b.status === 'Sustituida') && !isAdmin();
+    const inp = (field, val, type = 'text', ph = '', extra = '') => isLocked
+        ? `<span>${esc(val || '—')}</span>`
+        : `<input class="ficha-input" type="${type}" value="${esc(val)}" placeholder="${ph}" ${extra} onchange="updateFichaField(${c.id},'${field}',this.value)">`;
+    const sel = (field, val, opts) => isLocked
+        ? `<span>${esc(val || 'Pendiente')}</span>`
+        : `<select class="ficha-input" onchange="updateFichaField(${c.id},'${field}',this.value)">${opts.map(o => `<option value="${o}" ${(val || 'Pendiente') === o ? 'selected' : ''}>${o}</option>`).join('')}</select>`;
+
+    const resChofer = c.resultado_chofer || 'Pendiente';
+    const estadoClass = resChofer === 'No apto' ? 'estado-noapto' : resChofer === 'Pendiente' ? 'estado-pendiente' : '';
+    const estadoTexto = resChofer === 'Para ingresar'
+        ? `Para ingresar${c.fecha_ingreso_chofer ? ' ' + fmtFechaCorta(c.fecha_ingreso_chofer) : ''}`
+        : resChofer;
+
+    return `
+    <table class="ficha-table">
+        <thead>
+            <tr>
+                <th style="min-width:100px">ÁREA:</th>
+                <th style="min-width:120px">${inp('area', c.area, 'text', 'Ej: Logística')}</th>
+                <th colspan="3">AMBIENTALES</th>
+                <th colspan="2">PSICOTÉCNICO</th>
+                <th colspan="2">PREOCUPACIONAL</th>
+                <th style="min-width:100px">ANTECEDENTES<br>PENALES</th>
+                <th style="min-width:110px">MANIPULACIÓN<br>DE ALIMENTOS</th>
+                <th style="min-width:90px">NOSIS</th>
+            </tr>
+            <tr class="ficha-subhdr">
+                <th></th><th></th>
+                <th>Fecha de envío</th><th>Fecha estimada</th><th>Resultados</th>
+                <th>Fecha Adm.</th><th>Resultado</th>
+                <th>Fecha</th><th>Resultado</th>
+                <th></th><th></th><th></th>
+            </tr>
+        </thead>
+        <tbody>
+            <tr>
+                <td class="ficha-lbl">NOMBRE</td>
+                <td class="ficha-val">${inp('nombre', c.nombre)}</td>
+                <td>${inp('amb_fecha_envio', c.amb_fecha_envio, 'date')}</td>
+                <td>${inp('amb_fecha_estimada', c.amb_fecha_estimada, 'date')}</td>
+                <td>${sel('amb_resultado', c.amb_resultado, FICHA_SIMPLE_OPTS)}</td>
+                <td>${inp('psico_fecha', c.psico_fecha, 'date')}</td>
+                <td>${sel('psico_resultado', c.psico_resultado, FICHA_PSICO_OPTS)}</td>
+                <td>${inp('preocup_fecha', c.preocup_fecha, 'date')}</td>
+                <td>${sel('preocup_resultado', c.preocup_resultado, FICHA_SIMPLE_OPTS)}</td>
+                <td>${sel('antecedentes_resultado', c.antecedentes_resultado, FICHA_SIMPLE_OPTS)}</td>
+                <td>${sel('manipulacion_resultado', c.manipulacion_resultado, FICHA_SIMPLE_OPTS)}</td>
+                <td>${sel('nosis_resultado', c.nosis_resultado, FICHA_SIMPLE_OPTS)}</td>
+            </tr>
+            <tr><td class="ficha-lbl">APELLIDO</td><td class="ficha-val" colspan="11">${inp('apellido', c.apellido)}</td></tr>
+            <tr><td class="ficha-lbl">DNI</td><td class="ficha-val" colspan="11">${inp('dni', c.dni)}</td></tr>
+            <tr><td class="ficha-lbl">CUIL</td><td class="ficha-val" colspan="11">${inp('cuil', c.cuil)}</td></tr>
+            <tr><td class="ficha-lbl">Fecha nacimiento</td><td class="ficha-val" colspan="11">${inp('fecha_nacimiento', c.fecha_nacimiento, 'date', '', `min="${fechaNacMin()}" max="${fechaNacMax()}"`)}</td></tr>
+            <tr><td class="ficha-lbl">CEL</td><td class="ficha-val" colspan="11">${inp('celular', c.celular)}</td></tr>
+            <tr><td class="ficha-lbl">DOMICILIO</td><td class="ficha-val" colspan="11">${inp('domicilio', c.domicilio)}</td></tr>
+            <tr><td class="ficha-lbl">PUESTO</td><td class="ficha-val" colspan="11">${inp('puesto_candidato', c.puesto_candidato || b.puesto)}</td></tr>
+            <tr><td class="ficha-lbl">RAZÓN SOCIAL</td><td class="ficha-val" colspan="11">${inp('razon_social', c.razon_social)}</td></tr>
+            <tr class="ficha-estado-row ${estadoClass}">
+                <td colspan="12">
+                    <div class="ficha-estado-inner">
+                        <span style="font-weight:800;text-transform:uppercase;letter-spacing:.5px;font-size:11px">Estado:</span>
+                        ${isLocked ? `<strong>${esc(estadoTexto)}</strong>` : `
+                            <select class="ficha-input" style="width:auto;font-weight:700" onchange="updateCandChoferResultado(${c.id},this.value)">
+                                <option value="Pendiente" ${resChofer === 'Pendiente' ? 'selected' : ''}>Pendiente</option>
+                                <option value="Para ingresar" ${resChofer === 'Para ingresar' ? 'selected' : ''}>Para ingresar</option>
+                                <option value="No apto" ${resChofer === 'No apto' ? 'selected' : ''}>No apto</option>
+                            </select>
+                            ${resChofer === 'Para ingresar' ? `<input type="date" class="ficha-input" style="width:auto" value="${c.fecha_ingreso_chofer || ''}" onchange="updateCandChoferFecha(${c.id},this.value)">` : ''}
+                        `}
+                    </div>
+                </td>
+            </tr>
+        </tbody>
+    </table>`;
+}
+
+// b === null ⇒ postulante todavía sin búsqueda asignada
+function renderFichaCard(c, b) {
+    const isLocked = !!b && (b.status === 'Cerrada' || b.status === 'Finalizada' || b.status === 'Sustituida') && !isAdmin();
+
+    if (!b) {
+        return `
+        <div class="ficha-card ficha-card-unassigned" id="ficha-card-${c.id}">
+            <div class="ficha-card-hdr">
+                <div>
+                    <div class="ficha-card-puesto">
+                        <i class="fas fa-user-clock" style="font-size:11px;color:var(--orange)"></i> Postulante sin búsqueda
+                        <span class="tag tag-sin-asignar">Sin asignar</span>
+                    </div>
+                    <div class="ficha-card-meta">Todavía no está vinculado a ninguna búsqueda de Choferes/Ayudantes</div>
+                    <div class="ficha-card-meta">Selector a cargo:
+                        <select class="inline-select" style="width:auto" onchange="updateCandSelector(${c.id},this.value)">
+                            <option value="">— Sin asignar —</option>
+                            ${SELECTORES.map(s => `<option ${c.selector === s ? 'selected' : ''}>${s}</option>`).join('')}
+                        </select>
+                    </div>
+                </div>
+                <div class="ficha-card-actions">
+                    <button class="btn-sm btn-danger" onclick="removeCand(${c.id})" title="Eliminar postulante"><i class="fas fa-trash" style="font-size:10px"></i></button>
+                </div>
+            </div>
+            ${renderAsignarBusquedaBox(c.id)}
+            <div style="overflow-x:auto">${buildFichaTableHtml(c, {})}</div>
+        </div>`;
+    }
+
+    const archivosHtml = (b.archivos || []).length > 0
+        ? b.archivos.map(a => `
+            <div class="pdf-item">
+                <span class="pdf-item-name" onclick="abrirPDF('${a.url}')"><i class="fas fa-file-pdf" style="font-size:10px"></i> ${esc(a.nombre)}</span>
+                ${!isLocked ? `<button onclick="eliminarPDF(${a.id},'${a.url}')" style="background:none;border:none;color:#ccc;cursor:pointer;font-size:10px">✕</button>` : ''}
+            </div>`).join('')
+        : `<span class="tip" style="font-size:11px">Sin archivos PDF de esta búsqueda</span>`;
+
+    return `
+    <div class="ficha-card" id="ficha-card-${c.id}">
+        <div class="ficha-card-hdr">
+            <div>
+                <div class="ficha-card-puesto">
+                    <i class="fas fa-truck" style="font-size:11px;color:var(--muted)"></i> ${esc(b.puesto)}
+                    <span class="tag ${tagClass(b.status)}">${esc(b.status)}</span>
+                </div>
+                <div class="ficha-card-meta">${esc(b.numero)} · Selector: <strong>${esc(b.selector)}</strong> · <span class="motivo-chip ${motivoClass(b.motivo)}">${esc(b.motivo)}</span></div>
+            </div>
+            <div class="ficha-card-actions">
+                ${!isLocked ? `<button class="btn-sm btn-danger" onclick="removeCand(${c.id})" title="Eliminar postulante"><i class="fas fa-trash" style="font-size:10px"></i></button>` : ''}
+            </div>
+        </div>
+        <div style="overflow-x:auto">${buildFichaTableHtml(c, b)}</div>
+        <div class="ficha-card-files">
+            <div class="section-hdr" style="margin-bottom:3px">Archivos PDF (de la búsqueda)</div>
+            <div class="cell-scroll" style="max-height:44px">${archivosHtml}</div>
+            ${!isLocked ? `
+            <label class="pdf-upload-btn">
+                <i class="fas fa-upload" style="font-size:10px"></i> Subir PDF
+                <input type="file" accept=".pdf,.doc,.docx" class="pdf-file-input" onchange="subirPDF(${b.id},this)">
+            </label>` : ''}
+        </div>
+    </div>`;
+}
+
+function renderAsignarBusquedaBox(candId) {
+    const opts = busquedas.filter(b => catOf(b) === 'choferes' && b.status !== 'Finalizada');
+    if (opts.length === 0) {
+        return `<div class="tip" style="display:block;margin:8px 0">No hay búsquedas de Choferes/Ayudantes abiertas todavía para asignar. Creá una con "Nueva Búsqueda".</div>`;
+    }
+    return `
+    <div class="ficha-asignar-box">
+        <span style="font-size:11px;font-weight:700;color:#7c3d00;white-space:nowrap">Asignar a búsqueda:</span>
+        <select class="inline-select" id="asignar-sel-${candId}">
+            ${opts.map(b => `<option value="${b.id}">${esc(b.puesto)} · ${esc(b.selector)} (${esc(b.numero)})</option>`).join('')}
+        </select>
+        <button class="btn-sm" onclick="asignarCandidatoABusqueda(${candId})"><i class="fas fa-link" style="font-size:9px"></i> Asignar</button>
+    </div>`;
+}
+
+async function asignarCandidatoABusqueda(candId) {
+    const sel = document.getElementById('asignar-sel-' + candId);
+    const bid = +(sel?.value || 0);
+    if (!bid) return;
+    const { data, error } = await sb.from('candidatos').update({ busqueda_id: bid }).eq('id', candId).select();
+    if (error) { toast('Error al asignar: ' + (error.message || error.code), true); return; }
+    if (!data || data.length === 0) { toast('No se asignó (revisar policy UPDATE en candidatos)', true); return; }
+    unassignedCandidatos = unassignedCandidatos.filter(c => c.id !== candId); // ya no está "sin asignar"
+    await loadData(bid); refreshView(); toast('Postulante asignado a la búsqueda ✓');
+}
+
+async function updateCandSelector(candId, selector) {
+    const { data, error } = await sb.from('candidatos').update({ selector: selector || null }).eq('id', candId).select();
+    if (error) { toast('Error al asignar selector: ' + (error.message || error.code), true); return; }
+    if (!data || data.length === 0) { toast('No se asignó (revisar policy UPDATE en candidatos)', true); return; }
+    // Es un postulante sin asignar: se actualiza en memoria, sin recargar todas las búsquedas.
+    const c = unassignedCandidatos.find(x => x.id === candId);
+    if (c) Object.assign(c, data[0]); else await loadData(busquedaIdDeCandidato(candId));
+    refreshView(); toast('Selector asignado ✓');
+}
+
+// Descuenta días hábiles del conteo de espera de un candidato que no dependen del equipo (ej: candidato de licencia, feriado del sector).
+async function guardarJustificacion(candId) {
+    const dias   = Math.max(0, parseInt(document.getElementById('justif-dias-' + candId).value) || 0);
+    const motivo = document.getElementById('justif-motivo-' + candId).value.trim();
+    const { data, error } = await sb.from('candidatos').update({ demora_descuento_dias: dias, demora_descuento_motivo: motivo || null }).eq('id', candId).select();
+    if (error) { toast('Falta la columna "demora_descuento_dias"/"demora_descuento_motivo" en candidatos (Supabase)', true); return; }
+    if (!data || data.length === 0) { toast('No se guardó (revisar policy UPDATE en candidatos)', true); return; }
+    const bid = busquedaIdDeCandidato(candId);
+    await loadData(bid); refreshBusqueda(bid); toast('Demora justificada ✓');
+}
+
+function renderFichas() {
+    const base = busquedas.filter(b => catOf(b) === 'choferes');
+    const list = filteredIds ? base.filter(b => filteredIds.has(b.id)) : base;
+    const choferRes = document.getElementById('f-chofer-resultado')?.value || '';
+
+    let cards = [];
+    list.forEach(b => (b.candidatos || []).forEach(c => cards.push({ c, b })));
+    // Los postulantes sin búsqueda no heredan el filtro de "list" (no tienen b.selector):
+    // si hay un chip de selector activo, se filtran por el "selector a cargo" del postulante.
+    unassignedCandidatos
+        .filter(c => !selectorFiltroActivo || c.selector === selectorFiltroActivo)
+        .forEach(c => cards.push({ c, b: null }));
+    if (choferRes) cards = cards.filter(({ c }) => (c.resultado_chofer || 'Pendiente') === choferRes);
+
+    const order = { 'Pendiente': 0, 'Para ingresar': 1, 'No apto': 2 };
+    // Los sin asignar van primero para que un selector los vea y los vincule.
+    cards.sort((x, y) => (x.b ? 1 : 0) - (y.b ? 1 : 0)
+        || (order[x.c.resultado_chofer || 'Pendiente'] - order[y.c.resultado_chofer || 'Pendiente'])
+        || (y.c.id - x.c.id));
+
+    const totalPost    = cards.length;
+    const sinAsignar   = cards.filter(x => !x.b).length;
+    const pendientes   = cards.filter(x => (x.c.resultado_chofer || 'Pendiente') === 'Pendiente').length;
+    const paraIngresar = cards.filter(x => x.c.resultado_chofer === 'Para ingresar').length;
+    const noApto       = cards.filter(x => x.c.resultado_chofer === 'No apto').length;
+    document.getElementById('kpi-row-fichas').innerHTML = `
+        <div class="kpi"><div class="kpi-num">${totalPost}</div><div class="kpi-lbl">Postulantes</div></div>
+        <div class="kpi"><div class="kpi-num" style="color:var(--orange)">${sinAsignar}</div><div class="kpi-lbl">Sin asignar</div></div>
+        <div class="kpi"><div class="kpi-num" style="color:var(--orange)">${pendientes}</div><div class="kpi-lbl">Pendientes</div></div>
+        <div class="kpi"><div class="kpi-num" style="color:var(--green)">${paraIngresar}</div><div class="kpi-lbl">Para ingresar</div></div>
+        <div class="kpi"><div class="kpi-num" style="color:var(--red)">${noApto}</div><div class="kpi-lbl">No aptos</div></div>`;
+
+    const grid = document.getElementById('fichas-grid');
+    grid.innerHTML = cards.length > 0
+        ? cards.slice(0, fichasVisibles).map(({ c, b }) => renderFichaCard(c, b)).join('')
+            + mostrarMasHtml('fichas', Math.min(fichasVisibles, cards.length), cards.length)
+        : `<span class="tip">No hay postulantes cargados todavía. Usá "Nuevo Postulante" para cargar uno (podés asignarlo a una búsqueda más adelante).</span>`;
+
+    updateDeptoFilter();
+}
+
+function toggleComentarios(id, btn) {
+    const log = document.getElementById('est-log-' + id);
+    const icon = document.getElementById('est-icon-' + id);
+    const isVisible = log.style.display !== 'none';
+    log.style.display = isVisible ? 'none' : 'flex';
+    log.style.flexDirection = 'column';
+    icon.style.transform = isVisible ? '' : 'rotate(90deg)';
+}
+
+function renderKPIs() {
+    // Los KPI respetan el chip de selector activo (si hay uno, se ven SUS números),
+    // pero ignoran a propósito el resto de los filtros de paso (estado, depto,
+    // búsqueda de texto) — aunque estés mirando solo "Proceso", acá se ve el total.
+    const cat = busquedas.filter(inCategoria).filter(b => !selectorFiltroActivo || b.selector === selectorFiltroActivo);
+    const total       = cat.length;
+    const activas     = cat.filter(b => b.status === 'Proceso').length;
+    const reabiertas  = cat.filter(b => b.reopened_from).length;
+    const cerradas    = cat.filter(b => b.status === 'Cerrada').length;
+    const finalizadas = cat.filter(b => b.status === 'Finalizada').length;
+    const vencidas    = cat.filter(b => { const d = daysDiff(b.inicio); return d > (DEMORA_LIMITE[b.nivel] || 15) && b.status === 'Proceso'; }).length;
+    const alertas72   = cat.filter(alertaSectorVencido).length;
+    document.getElementById('kpi-row').innerHTML = `
+        <div class="kpi"><div class="kpi-num">${total}</div><div class="kpi-lbl">Total búsquedas</div></div>
+        <div class="kpi"><div class="kpi-num" style="color:var(--blue)">${activas}</div><div class="kpi-lbl">En proceso</div></div>
+        <div class="kpi"><div class="kpi-num" style="color:var(--green)">${cerradas}</div><div class="kpi-lbl">Cerradas</div></div>
+        <div class="kpi"><div class="kpi-num" style="color:#92400e">${finalizadas}</div><div class="kpi-lbl">Finalizadas</div></div>
+        <div class="kpi"><div class="kpi-num" style="color:var(--red)">${vencidas}</div><div class="kpi-lbl">Fuera de plazo</div></div>
+        <div class="kpi"><div class="kpi-num" style="color:var(--blue)">${reabiertas}</div><div class="kpi-lbl">Reabiertas</div></div>
+        <div class="kpi"><div class="kpi-num" style="color:var(--red)">${alertas72}</div><div class="kpi-lbl">Alertas 72hs sector</div></div>`;
+}
+
+// El buscador de texto usa oninput (dispara en cada tecla): con muchas búsquedas cargadas,
+// recalcular filtros y re-renderizar toda la tabla en cada letra se siente lento al tipear.
+// Con este pequeño debounce solo se re-renderiza ~200ms después de la última tecla.
+let _applyFiltersTimer = null;
+function applyFiltersDebounced() {
+    clearTimeout(_applyFiltersTimer);
+    _applyFiltersTimer = setTimeout(applyFilters, 200);
+}
+
+function applyFilters() {
+    resetPaginado();
+    refreshView();
+}
+
+function computeFilteredIds() {
+    const sel    = selectorFiltroActivo;
+    const tipo   = document.getElementById('f-tipo').value;
+    const depto  = document.getElementById('f-depto').value;
+    const status = document.getElementById('f-status').value;
+    const reab   = document.getElementById('f-reabierta').value;
+    const alerta72 = document.getElementById('f-alerta72').value;
+    const search = (document.getElementById('f-search').value || '').trim().toLowerCase();
+    return busquedas
+        .filter(inCategoria)
+        .filter(b => {
+            if (sel    && (b.selector || '') !== sel)  return false;
+            if (tipo   && (b.tipo || '') !== tipo)     return false;
+            if (depto  && (b.depto || '') !== depto)   return false;
+            if (status && (b.status || '') !== status) return false;
+            if (reab === 'si' && !b.reopened_from)     return false;
+            if (reab === 'no' && b.reopened_from)      return false;
+            if (alerta72 === 'si' && !alertaSectorVencido(b)) return false;
+            if (search) {
+                const hay = ((b.puesto || '') + ' ' + (b.depto || '') + ' ' + (b.selector || '')).toLowerCase();
+                if (!hay.includes(search)) return false;
+            }
+            return true;
+        }).reduce((set, b) => set.add(b.id), new Set());
+}
+
+function updateDeptoFilter() {
+    const deptos = [...new Set(busquedas
+        .filter(inCategoria)
+        .map(b => b.depto).filter(Boolean))];
+    const sel = document.getElementById('f-depto');
+    const cur = sel.value;
+    sel.innerHTML = '<option value="">Todos los dptos.</option>' + deptos.map(d => `<option value="${esc(d)}" ${d === cur ? 'selected' : ''}>${esc(d)}</option>`).join('');
+}
+
+
+</script>
+
+<script>
+// ══════════════════════════════════════════════
+//  ACTIONS.JS — altas, bajas y ediciones: todo lo que guarda algo en la planilla
+//  (búsquedas, candidatos, psicotécnicos, verificaciones, archivos PDF).
+// ══════════════════════════════════════════════
+// ══════════════════════════════════════════════
+//  REFRESCO DESPUÉS DE GUARDAR — solo lo que cambió
+// ══════════════════════════════════════════════
+// Tras editar un candidato: si es un postulante sin asignar se actualiza en memoria;
+// si pertenece a una búsqueda, se recarga solo esa búsqueda y se redibuja su fila.
+// (Antes, para los sin asignar, se recargaban TODAS las búsquedas en cada cambio.)
+async function refrescarCandidato(candId, row) {
+    const sinAsignar = unassignedCandidatos.find(c => c.id === candId);
+    if (sinAsignar) { if (row) Object.assign(sinAsignar, row); refreshView(); return; }
+    const bid = busquedaIdDeCandidato(candId);
+    await loadData(bid);
+    refreshBusqueda(bid);
+}
+
+// Trae una búsqueda puntual (recién creada/reabierta) y la suma arriba de la lista,
+// sin volver a bajar todas las búsquedas.
+async function agregarBusquedaEnMemoria(id) {
+    const { data, error } = await conTimeout(sb.from('busquedas').select(BUSQUEDA_SELECT).eq('id', id).maybeSingle());
+    if (error || !data) { await loadDataFull(); return; }
+    busquedas = [mapRow(data), ...busquedas.filter(b => b.id !== id)];
+    marcarResumenViejo();
+}
+
+// "historial" ya no viene en la carga masiva: se pide solo al reabrir.
+async function traerHistorial(busquedaId) {
+    const { data } = await sb.from('historial').select('*').eq('busqueda_id', busquedaId).order('id');
+    return data || [];
+}
+
+// ══════════════════════════════════════════════
+//  UPDATE FIELD
+// ══════════════════════════════════════════════
+async function toggleHerramienta(id, herramienta, checked) {
+    const b = busquedas.find(x => x.id === id) || {};
+    let arr = (b.herramientas || '').split(',').map(s => s.trim()).filter(Boolean);
+    if (checked) { if (!arr.includes(herramienta)) arr.push(herramienta); }
+    else { arr = arr.filter(h => h !== herramienta); }
+    const val = arr.join(', ');
+    let { data, error } = await sb.from('busquedas').update({ herramientas: val }).eq('id', id).select();
+    if (error && error.message && error.message.includes('herramientas')) {
+        toast('Falta la columna "herramientas" en la planilla (ver SQL)', true); return;
+    }
+    if (error) { toast('Error al guardar: ' + (error.message || error.code), true); return; }
+    if (!data || data.length === 0) { toast('No se guardó (revisar policy UPDATE)', true); return; }
+    aplicarCambiosBusqueda(data[0]); refreshBusqueda(id); toast('Herramientas actualizadas ✓');
+}
+
+async function updateField(id, field, val) {
+    if (!fechaValida(val)) { toast('Fecha inválida (año fuera de rango) — no se guardó', true); refreshView(); return; }
+    if (field === 'ingreso' && val) {
+        const msg = isAdmin()
+            ? 'Vas a cargar la fecha de ingreso: esto cambia el Estado a "Cerrada" automáticamente. ¿Confirmás?'
+            : 'Vas a cargar la fecha de ingreso: esto cierra automáticamente la búsqueda (Estado: Cerrada) y, al no ser admin, vos mismo/a vas a dejar de poder editarla después. ¿Confirmás?';
+        if (!(await confirmar(msg))) { refreshView(); return; }
+    }
+    const update = { [field]: val };
+    if (field === 'ingreso' && val) update.status = 'Cerrada';
+    const { data, error } = await sb.from('busquedas').update(update).eq('id', id).select();
+    if (error) { toast('Error al guardar: ' + (error.message || error.code), true); return; }
+    if (!data || data.length === 0) { toast('No se guardó (revisar policy UPDATE en busquedas)', true); return; }
+    // Se aplica en memoria lo que devolvió el UPDATE (sin volver a pedir la búsqueda entera).
+    if (!aplicarCambiosBusqueda(data[0])) await loadData(id);
+    if (field === 'ingreso') await checkAndFinalizeSearches();
+    refreshBusqueda(id);
+    const cerrandoSinIngreso = field === 'status' && (val === 'Cerrada' || val === 'Finalizada') && !data[0].ingreso;
+    toast(cerrandoSinIngreso ? 'Guardado — ojo: se cerró sin cargar la fecha de ingreso' : 'Guardado ✓');
+}
+
+async function addEstadoEntry(id) {
+    const input = document.getElementById('estado-input-' + id);
+    const texto = input?.value.trim();
+    if (!texto) return;
+    const { error } = await sb.from('estado_log').insert({ busqueda_id: id, texto, fecha: today() });
+    if (error) { toast('Error al guardar', true); return; }
+    input.value = '';
+    await loadData(id); refreshBusqueda(id); toast('Comentario agregado ✓');
+}
+
+async function removeEstadoEntry(entryId) {
+    if (!isAdmin()) { toast('Solo un administrador puede eliminar comentarios', true); return; }
+    if (!(await confirmar('¿Eliminar este comentario? Esta acción no se puede deshacer.'))) return;
+    const bid = findBusquedaId(b => (b.estado_busqueda || []).some(e => e.id === entryId));
+    await sb.from('estado_log').delete().eq('id', entryId);
+    await loadData(bid); refreshBusqueda(bid); toast('Eliminado');
+}
+
+function toggleCandModalFechas() {
+    const estado = document.getElementById('cand-estado').value;
+    document.getElementById('cand-grp-entrevista').classList.toggle('hidden', estado !== 'Entrevista');
+    const grpRech = document.getElementById('cand-grp-rechazo');
+    grpRech.classList.toggle('hidden', estado !== 'Rechazado' && estado !== 'Baja');
+    const lbl = grpRech.querySelector('label');
+    if (lbl) lbl.textContent = estado === 'Baja' ? 'Fecha en que se bajó' : 'Fecha de rechazo';
+}
+
+function openCandModal(id) {
+    document.getElementById('cand-grp-busqueda').classList.add('hidden');
+    document.getElementById('cand-grp-selector').classList.add('hidden');
+    document.getElementById('cand-bid').value = id;
+    document.getElementById('cand-nombre').value = '';
+    document.getElementById('cand-estado').value = 'Enviado';
+    document.getElementById('cand-fecha-envio').value = today();
+    document.getElementById('cand-fecha-entrevista').value = '';
+    document.getElementById('cand-fecha-rechazo').value = '';
+    toggleCandModalFechas();
+    openModal('modal-cand');
+}
+
+// Muestra el selector de "Selector a cargo" solo cuando el postulante queda sin búsqueda vinculada.
+function toggleCandSelectorGroup() {
+    const sinBusqueda = !document.getElementById('cand-bid').value;
+    document.getElementById('cand-grp-selector').classList.toggle('hidden', !sinBusqueda);
+}
+
+// ── Nuevo Postulante (desde la vista de Fichas / Choferes y Ayudantes) ──
+// Por defecto queda SIN búsqueda asignada: se le puede igual asignar un selector a cargo,
+// y un selector vincula la búsqueda después desde la ficha.
+function openNuevoPostulanteModal() {
+    const opts = busquedas.filter(b => catOf(b) === 'choferes');
+    const selEl = document.getElementById('cand-busqueda-select');
+    selEl.innerHTML = '<option value="">— Sin asignar (se vincula a una búsqueda después) —</option>'
+        + opts.map(b => `<option value="${b.id}">${esc(b.puesto)} · ${esc(b.selector)} (${esc(b.numero)})</option>`).join('');
+    document.getElementById('cand-selector').innerHTML = '<option value="">— Elegir selector —</option>'
+        + SELECTORES.map(s => `<option>${s}</option>`).join('');
+    document.getElementById('cand-grp-busqueda').classList.remove('hidden');
+    document.getElementById('cand-bid').value = '';
+    document.getElementById('cand-nombre').value = '';
+    document.getElementById('cand-estado').value = 'Enviado';
+    document.getElementById('cand-fecha-envio').value = today();
+    document.getElementById('cand-fecha-entrevista').value = '';
+    document.getElementById('cand-fecha-rechazo').value = '';
+    toggleCandModalFechas();
+    toggleCandSelectorGroup();
+    openModal('modal-cand');
+}
+
+async function saveCand() {
+    const bidRaw = document.getElementById('cand-bid').value;
+    const id     = bidRaw ? +bidRaw : null;
+    const nombre = document.getElementById('cand-nombre').value.trim();
+    const estado = document.getElementById('cand-estado').value;
+    if (!nombre) return;
+    const fEnvio      = document.getElementById('cand-fecha-envio').value || today();
+    const fEntrevista = document.getElementById('cand-fecha-entrevista').value;
+    const fRechazo    = document.getElementById('cand-fecha-rechazo').value;
+    const selector    = id ? null : (document.getElementById('cand-selector').value || null);
+
+    // ── FIX: construimos el row solo con columnas que existen ──
+    const row = { busqueda_id: id, nombre, estado, fecha_envio: fEnvio };
+    if (!id) row.selector = selector;
+    if (estado === 'Entrevista' && fEntrevista) row.fecha_entrevista = fEntrevista;
+    if ((estado === 'Rechazado' || estado === 'Baja') && fRechazo) row.fecha_rechazo = fRechazo;
+
+    const { data: nuevo, error } = await sb.from('candidatos').insert(row).select();
+    if (error) {
+        console.error('saveCand error:', error, 'ROW:', row);
+        toast('Error: ' + (error.message || error.details || error.hint || error.code || 'desconocido'), true);
+        return;
+    }
+    closeModal('modal-cand');
+    if (id) { await loadData(id); refreshBusqueda(id); }
+    else { unassignedCandidatos = [...(nuevo || []), ...unassignedCandidatos]; refreshView(); }
+    toast('Candidato agregado ✓');
+}
+
+async function removeCand(candId) {
+    if (!(await confirmar('¿Eliminar este candidato? Esta acción no se puede deshacer.'))) return;
+    const bid = busquedaIdDeCandidato(candId);
+    const { error } = await sb.from('candidatos').delete().eq('id', candId);
+    if (error) { toast('Error al eliminar: ' + (error.message || error.code), true); return; }
+    if (bid) { await loadData(bid); refreshBusqueda(bid); }
+    else { unassignedCandidatos = unassignedCandidatos.filter(c => c.id !== candId); refreshView(); }
+    toast('Candidato eliminado');
+}
+
+// ── FIX PRINCIPAL: updateCandEstado ya no manda fecha_rechazo=null cuando no existe la col ──
+async function updateCandEstado(candId, estado) {
+    const hoy = today();
+    const update = { estado };
+    const c = busquedas.flatMap(b => b.candidatos).find(x => x.id === candId) || {};
+
+    if (estado === 'Entrevista') {
+        update.fecha_entrevista = c.fecha_entrevista || hoy;
+        // Solo nullificamos fecha_rechazo si la columna existe (ya corriste el ALTER TABLE)
+        update.fecha_rechazo = null;
+    }
+    if (estado === 'Rechazado') {
+        update.fecha_rechazo = c.fecha_rechazo || hoy;
+    }
+    if (estado === 'Baja') {
+        update.fecha_rechazo = c.fecha_rechazo || hoy;
+    }
+    if (estado === 'Enviado') {
+        update.fecha_entrevista = null;
+        update.fecha_rechazo = null;
+    }
+    if (estado === 'Oferta') {
+        update.fecha_rechazo = null;
+    }
+
+    const { data, error } = await sb.from('candidatos').update(update).eq('id', candId).select();
+    if (error) {
+        // Si el error es por fecha_rechazo inexistente, reintentamos SIN esa columna
+        if (error.message && error.message.includes('fecha_rechazo')) {
+            const updateSinRechazo = { estado };
+            if (estado === 'Entrevista') updateSinRechazo.fecha_entrevista = c.fecha_entrevista || hoy;
+            if (estado === 'Enviado')    updateSinRechazo.fecha_entrevista = null;
+            const { data: d2, error: e2 } = await sb.from('candidatos').update(updateSinRechazo).eq('id', candId).select();
+            if (e2) { toast('Error: ' + (e2.message || e2.code), true); return; }
+            if (!d2 || d2.length === 0) { toast('No se actualizó (revisar policy UPDATE en candidatos)', true); return; }
+            await refrescarCandidato(candId, d2[0]); toast('Estado actualizado ✓');
+            return;
+        }
+        toast('Error: ' + (error.message || error.code), true);
+        return;
+    }
+    if (!data || data.length === 0) { toast('No se actualizó (revisar policy UPDATE en candidatos)', true); return; }
+    await refrescarCandidato(candId, data[0]); toast('Estado actualizado ✓');
+}
+
+async function updateCandFecha(candId, field, val) {
+    if (!fechaValida(val)) { toast('Fecha inválida (año fuera de rango) — no se guardó', true); refreshView(); return; }
+    const { data, error } = await sb.from('candidatos').update({ [field]: val || null }).eq('id', candId).select();
+    if (error) { toast('Error al guardar fecha: ' + (error.message || error.code), true); return; }
+    if (!data || data.length === 0) { toast('No se guardó (revisar policy UPDATE en candidatos)', true); return; }
+    await refrescarCandidato(candId, data[0]); toast('Fecha actualizada ✓');
+}
+
+// ── Choferes y Ayudantes: estado de ingreso por postulante ──
+async function updateCandChoferResultado(candId, resultado) {
+    const update = { resultado_chofer: resultado };
+    if (resultado !== 'Para ingresar') update.fecha_ingreso_chofer = null;
+    let { data, error } = await sb.from('candidatos').update(update).eq('id', candId).select();
+    if (error && error.message && /resultado_chofer|fecha_ingreso_chofer/.test(error.message)) {
+        toast('Falta agregar las columnas "resultado_chofer" y "fecha_ingreso_chofer" en la tabla candidatos (Supabase)', true);
+        return;
+    }
+    if (error) { toast('Error: ' + (error.message || error.code), true); return; }
+    if (!data || data.length === 0) { toast('No se actualizó (revisar policy UPDATE en candidatos)', true); return; }
+    await refrescarCandidato(candId, data[0]); toast('Estado actualizado ✓');
+}
+
+async function updateCandChoferFecha(candId, val) {
+    if (!fechaValida(val)) { toast('Fecha inválida (año fuera de rango) — no se guardó', true); refreshView(); return; }
+    const { data, error } = await sb.from('candidatos').update({ fecha_ingreso_chofer: val || null }).eq('id', candId).select();
+    if (error && error.message && error.message.includes('fecha_ingreso_chofer')) {
+        toast('Falta agregar la columna "fecha_ingreso_chofer" en la tabla candidatos (Supabase)', true);
+        return;
+    }
+    if (error) { toast('Error al guardar fecha: ' + (error.message || error.code), true); return; }
+    if (!data || data.length === 0) { toast('No se guardó (revisar policy UPDATE en candidatos)', true); return; }
+    await refrescarCandidato(candId, data[0]); toast('Fecha actualizada ✓');
+}
+
+// ══════════════════════════════════════════════
+//  FICHA COMPLETA DEL POSTULANTE — modal (opcional, uso puntual)
+// ══════════════════════════════════════════════
+function openFichaModal(candId) {
+    document.getElementById('ficha-cand-id').value = candId;
+    renderFichaModalContent(candId);
+    openModal('modal-ficha');
+}
+
+function renderFichaModalContent(candId) {
+    const b = busquedas.find(bb => (bb.candidatos || []).some(cc => cc.id === candId));
+    const c = b ? b.candidatos.find(cc => cc.id === candId) : null;
+    const box = document.getElementById('ficha-content');
+    if (!c || !b) { box.innerHTML = '<span class="tip">No se encontró el candidato</span>'; return; }
+    box.innerHTML = `<div style="overflow-x:auto">${buildFichaTableHtml(c, b)}</div>
+    <div class="tip" style="margin-top:10px;display:block">
+        <i class="fas fa-info-circle"></i> Si algún campo no se guarda, es probable que falte agregar la columna correspondiente en la tabla <strong>candidatos</strong> de Supabase (ver aviso emergente al guardar).
+    </div>`;
+}
+
+async function updateFichaField(candId, field, val) {
+    if (!fechaValida(val)) { toast('Fecha inválida (año fuera de rango) — no se guardó', true); refreshView(); return; }
+    const { data, error } = await sb.from('candidatos').update({ [field]: val || null }).eq('id', candId).select();
+    if (error) {
+        toast('Falta la columna "' + field + '" en la tabla candidatos (Supabase)', true);
+        return;
+    }
+    if (!data || data.length === 0) { toast('No se guardó (revisar policy UPDATE en candidatos)', true); return; }
+    await refrescarCandidato(candId, data[0]);
+    if (document.getElementById('ficha-cand-id')?.value == candId && !document.getElementById('modal-ficha').classList.contains('hidden')) {
+        renderFichaModalContent(candId);
+    }
+    toast('Guardado ✓');
+}
+
+function openPsicoModal(id) {
+    document.getElementById('psico-bid').value = id;
+    ['psico-nombre', 'psico-realizado', 'psico-auth'].forEach(i => document.getElementById(i).value = '');
+    document.getElementById('psico-selector').value = '';
+    openModal('modal-psico');
+}
+async function savePsico() {
+    const id           = +document.getElementById('psico-bid').value;
+    const nombre       = document.getElementById('psico-nombre').value.trim();
+    const resultado    = document.getElementById('psico-resultado').value;
+    const selector_psico = document.getElementById('psico-selector').value;
+    const realizado_por  = document.getElementById('psico-realizado').value.trim();
+    const auth_por       = document.getElementById('psico-auth').value.trim();
+    if (!nombre) return;
+    const { error } = await sb.from('psicotecnicos').insert({ busqueda_id: id, nombre, resultado, selector_psico, realizado_por, auth_por });
+    if (error) { toast('Error al guardar', true); return; }
+    closeModal('modal-psico'); await loadData(id); refreshBusqueda(id); toast('Psicotécnico agregado ✓');
+}
+async function removePsico(psicoId) {
+    if (!(await confirmar('¿Eliminar este psicotécnico? Esta acción no se puede deshacer.'))) return;
+    const bid = findBusquedaId(b => (b.psicotecnicos || []).some(p => p.id === psicoId));
+    await sb.from('psicotecnicos').delete().eq('id', psicoId);
+    await loadData(bid); refreshBusqueda(bid); toast('Eliminado');
+}
+
+function openVerifModal(id) {
+    document.getElementById('verif-bid').value = id;
+    document.getElementById('verif-tipo').value     = 'Nosis';
+    document.getElementById('verif-resultado').value = 'Pendiente';
+    document.getElementById('verif-selector').value  = '';
+    document.getElementById('verif-obs').value       = '';
+    openModal('modal-verif');
+}
+async function saveVerif() {
+    const id           = +document.getElementById('verif-bid').value;
+    const tipo         = document.getElementById('verif-tipo').value;
+    const resultado    = document.getElementById('verif-resultado').value;
+    const selector_verif = document.getElementById('verif-selector').value;
+    const observaciones  = document.getElementById('verif-obs').value.trim();
+
+    // ── Contador: fecha_inicio al crear; si nace ya resuelto, también fecha_fin ──
+    const row = { busqueda_id: id, tipo, resultado, selector_verif, observaciones, fecha_inicio: today() };
+    if (!verifEnCurso(resultado)) row.fecha_fin = today();
+
+    let { error } = await sb.from('verificaciones').insert(row);
+    // Fallback si todavía no corriste el ALTER TABLE (columnas fecha_inicio/fecha_fin)
+    if (error && error.message && /fecha_(inicio|fin)/.test(error.message)) {
+        ({ error } = await sb.from('verificaciones').insert({ busqueda_id: id, tipo, resultado, selector_verif, observaciones }));
+    }
+    if (error) { toast('Error al guardar: ' + (error.message || error.code), true); return; }
+    closeModal('modal-verif'); await loadData(id); refreshBusqueda(id); toast('Verificación agregada ✓');
+}
+
+// ── Editar estado inline + congelar/reactivar contador ──
+async function updateVerifEstado(verifId, resultado) {
+    const bid = findBusquedaId(b => (b.verificaciones || []).some(x => x.id === verifId));
+    const v = busquedas.flatMap(b => b.verificaciones).find(x => x.id === verifId) || {};
+    const update = { resultado };
+    if (verifEnCurso(resultado)) {
+        update.fecha_fin = null;                       // reabre → vuelve a correr el contador
+    } else {
+        update.fecha_fin = v.fecha_fin || today();     // resuelve → congela en la fecha del cambio
+    }
+    let { data, error } = await sb.from('verificaciones').update(update).eq('id', verifId).select();
+    // Fallback si no existe fecha_fin todavía
+    if (error && error.message && error.message.includes('fecha_fin')) {
+        ({ data, error } = await sb.from('verificaciones').update({ resultado }).eq('id', verifId).select());
+    }
+    if (error) { toast('Error: ' + (error.message || error.code), true); return; }
+    if (!data || data.length === 0) { toast('No se actualizó (revisar policy UPDATE en verificaciones)', true); return; }
+    await loadData(bid); refreshBusqueda(bid); toast('Estado actualizado ✓');
+}
+
+async function removeVerif(verifId) {
+    if (!(await confirmar('¿Eliminar esta verificación? Esta acción no se puede deshacer.'))) return;
+    const bid = findBusquedaId(b => (b.verificaciones || []).some(x => x.id === verifId));
+    await sb.from('verificaciones').delete().eq('id', verifId);
+    await loadData(bid); refreshBusqueda(bid); toast('Eliminado');
+}
+
+async function addNew() {
+    const puesto = document.getElementById('n-puesto').value.trim();
+    if (!puesto) { toast('Ingresá el puesto', true); return; }
+    const nivel = document.getElementById('n-nivel').value.trim() || 'Otros';
+    const row = {
+        numero: await nextNro(), puesto,
+        selector:  document.getElementById('n-selector').value,
+        depto:     document.getElementById('n-depto').value || 'Sin definir',
+        tipo:      document.getElementById('n-tipo').value,
+        motivo:    document.getElementById('n-motivo').value,
+        nivel,
+        sueldo:    parseFloat(document.getElementById('n-sueldo').value) || 0,
+        jornada:   document.getElementById('n-jornada').value,
+        ubicacion: document.getElementById('n-ubicacion').value,
+        inicio:    document.getElementById('n-inicio').value || today(),
+        status: 'Proceso', ingreso: null, ingreso_nombre: '',
+        categoria: currentCategoria === 'choferes' ? 'choferes' : null
+    };
+    let { data, error } = await sb.from('busquedas').insert(row).select().single();
+    // Fallback si todavía no corriste el ALTER TABLE (columna categoria)
+    if (error && error.message && error.message.includes('categoria')) {
+        delete row.categoria;
+        ({ data, error } = await sb.from('busquedas').insert(row).select().single());
+    }
+    if (error) { toast('Error al crear búsqueda', true); return; }
+    await sb.from('historial').insert({ busqueda_id: data.id, texto: 'Apertura de vacante', fecha: new Date().toISOString() });
+    closeModal('modal-nueva'); await agregarBusquedaEnMemoria(data.id); refreshView(); toast('Búsqueda creada ✓');
+}
+
+async function reabrir(id) {
+    const orig = busquedas.find(x => x.id === id);
+    if (!orig) { toast('No se encontró la búsqueda', true); return; }
+    if (!(await confirmar('¿Reabrir búsqueda "' + orig.puesto + '"? Se creará una nueva entrada en Proceso.'))) return;
+    const nuevaRow = {
+        numero: await nextNro(), puesto: orig.puesto, selector: orig.selector,
+        depto: orig.depto, tipo: orig.tipo, motivo: orig.motivo, nivel: orig.nivel,
+        sueldo: orig.sueldo, jornada: orig.jornada, ubicacion: orig.ubicacion,
+        inicio: today(), status: 'Proceso', ingreso: null, ingreso_nombre: '',
+        categoria: orig.categoria || null, herramientas: orig.herramientas || null,
+        reopened_from: orig.numero
+    };
+    let { data: nueva, error: errInsert } = await sb.from('busquedas').insert(nuevaRow).select().single();
+    if (errInsert && errInsert.message && /categoria|herramientas/.test(errInsert.message)) {
+        delete nuevaRow.categoria; delete nuevaRow.herramientas;
+        ({ data: nueva, error: errInsert } = await sb.from('busquedas').insert(nuevaRow).select().single());
+    }
+    if (errInsert && errInsert.message && /reopened_from/.test(errInsert.message)) {
+        delete nuevaRow.reopened_from;
+        ({ data: nueva, error: errInsert } = await sb.from('busquedas').insert(nuevaRow).select().single());
+    }
+    if (errInsert) { toast('Error al reabrir: ' + (errInsert.message || 'verificar permisos'), true); return; }
+    const textoOrigen = `Reapertura de ${orig.numero} — "${orig.puesto}". Anterior ingresado: ${orig.ingreso_nombre || 'N/D'} (${orig.ingreso || 'sin fecha'})`;
+    await sb.from('estado_log').insert({ busqueda_id: nueva.id, texto: textoOrigen, fecha: today() });
+    try {
+        const histEntries = [{ busqueda_id: nueva.id, texto: textoOrigen, fecha: new Date().toISOString() }];
+        const histOrig = await traerHistorial(orig.id);
+        if (histOrig.length > 0) {
+            histOrig.forEach(h => histEntries.push({ busqueda_id: nueva.id, texto: '[Historial copiado] ' + h.texto, fecha: new Date().toISOString() }));
+        }
+        await sb.from('historial').insert(histEntries);
+    } catch (e) { console.warn('No se pudo copiar historial:', e); }
+    let fechaBaja = await pedirTexto('Fecha de baja del que ingresó (AAAA-MM-DD). Dejá vacío si seguía hasta hoy:', today());
+    const updOrig = { status: 'Cerrada' };
+    if (fechaBaja && fechaBaja.trim()) {
+        const f = fechaBaja.trim();
+        if (/^\d{4}-\d{2}-\d{2}$/.test(f) && fechaValida(f)) updOrig.fecha_baja = f;
+        else toast('Fecha de baja inválida — se reabrió igual, pero sin guardar esa fecha', true);
+    }
+    await sb.from('busquedas').update(updOrig).eq('id', id);
+    await loadData(id); await agregarBusquedaEnMemoria(nueva.id); refreshView();
+    toast('Búsqueda reabierta como ' + nueva.numero + ' ✓');
+}
+
+// Reapertura manual con el contador en 0 (por demora del sector, o por cualquier otro motivo mientras
+// sigue "Proceso"): a diferencia de reabrir(), acá nadie ingresó todavía, así que no corresponde
+// preguntar fecha de baja.
+async function reabrirPorDemora(id) {
+    const orig = busquedas.find(x => x.id === id);
+    if (!orig) { toast('No se encontró la búsqueda', true); return; }
+    if (!(await confirmar('¿Reabrir "' + orig.puesto + '" con el contador en 0? Se marcará esta entrada como Sustituida y se creará una nueva con fecha de inicio hoy.'))) return;
+    const nuevaRow = {
+        numero: await nextNro(), puesto: orig.puesto, selector: orig.selector,
+        depto: orig.depto, tipo: orig.tipo, motivo: orig.motivo, nivel: orig.nivel,
+        sueldo: orig.sueldo, jornada: orig.jornada, ubicacion: orig.ubicacion,
+        inicio: today(), status: 'Proceso', ingreso: null, ingreso_nombre: '',
+        categoria: orig.categoria || null, herramientas: orig.herramientas || null,
+        reopened_from: orig.numero
+    };
+    let { data: nueva, error: errInsert } = await sb.from('busquedas').insert(nuevaRow).select().single();
+    if (errInsert && errInsert.message && /categoria|herramientas/.test(errInsert.message)) {
+        delete nuevaRow.categoria; delete nuevaRow.herramientas;
+        ({ data: nueva, error: errInsert } = await sb.from('busquedas').insert(nuevaRow).select().single());
+    }
+    if (errInsert && errInsert.message && /reopened_from/.test(errInsert.message)) {
+        delete nuevaRow.reopened_from;
+        ({ data: nueva, error: errInsert } = await sb.from('busquedas').insert(nuevaRow).select().single());
+    }
+    if (errInsert) { toast('Error al reabrir: ' + (errInsert.message || 'verificar permisos'), true); return; }
+    const textoOrigen = `Reapertura de ${orig.numero} — "${orig.puesto}" con el contador en 0 (nueva fecha de inicio: ${today()}).`;
+    await sb.from('estado_log').insert({ busqueda_id: nueva.id, texto: textoOrigen, fecha: today() });
+    try {
+        await sb.from('historial').insert({ busqueda_id: nueva.id, texto: textoOrigen, fecha: new Date().toISOString() });
+    } catch (e) { console.warn('No se pudo copiar historial:', e); }
+    let { error: errUpd } = await sb.from('busquedas').update({ status: 'Sustituida' }).eq('id', id);
+    if (errUpd) ({ error: errUpd } = await sb.from('busquedas').update({ status: 'Cerrada' }).eq('id', id));
+    await loadData(id); await agregarBusquedaEnMemoria(nueva.id); refreshView();
+    toast('Búsqueda reabierta como ' + nueva.numero + ' ✓');
+}
+
+// Reapertura administrativa: crea un número de búsqueda nuevo pero mantiene la fecha de inicio
+// (y "Enviado al sector"/"Decisión del sector" si ya estaban cargadas), así el Total Proceso
+// sigue sumando en vez de arrancar en 0. Distinto de reabrirPorDemora(), que sí resetea el contador.
+async function reabrirContinuarConteo(id) {
+    const orig = busquedas.find(x => x.id === id);
+    if (!orig) { toast('No se encontró la búsqueda', true); return; }
+    const totalActual = tramosDemora(orig).total;
+    if (!(await confirmar('¿Reabrir "' + orig.puesto + '" continuando el conteo actual (Total Proceso: ' + totalActual + 'hd)? Se creará una búsqueda nueva con la misma fecha de inicio y se marcará esta como Sustituida.'))) return;
+    const nuevaRow = {
+        numero: await nextNro(), puesto: orig.puesto, selector: orig.selector,
+        depto: orig.depto, tipo: orig.tipo, motivo: orig.motivo, nivel: orig.nivel,
+        sueldo: orig.sueldo, jornada: orig.jornada, ubicacion: orig.ubicacion,
+        inicio: orig.inicio, enviado_sector: orig.cp || null, decision_sector: orig.decision_sector || null,
+        status: 'Proceso', ingreso: null, ingreso_nombre: '',
+        categoria: orig.categoria || null, herramientas: orig.herramientas || null,
+        reopened_from: orig.numero
+    };
+    let { data: nueva, error: errInsert } = await sb.from('busquedas').insert(nuevaRow).select().single();
+    if (errInsert && errInsert.message && /categoria|herramientas/.test(errInsert.message)) {
+        delete nuevaRow.categoria; delete nuevaRow.herramientas;
+        ({ data: nueva, error: errInsert } = await sb.from('busquedas').insert(nuevaRow).select().single());
+    }
+    if (errInsert && errInsert.message && /decision_sector/.test(errInsert.message)) {
+        delete nuevaRow.decision_sector;
+        ({ data: nueva, error: errInsert } = await sb.from('busquedas').insert(nuevaRow).select().single());
+    }
+    if (errInsert && errInsert.message && /reopened_from/.test(errInsert.message)) {
+        delete nuevaRow.reopened_from;
+        ({ data: nueva, error: errInsert } = await sb.from('busquedas').insert(nuevaRow).select().single());
+    }
+    if (errInsert) { toast('Error al reabrir: ' + (errInsert.message || 'verificar permisos'), true); return; }
+    const textoOrigen = `Reapertura de ${orig.numero} — "${orig.puesto}" continuando el conteo (Total Proceso al reabrir: ${totalActual}hd, inicio original: ${orig.inicio}).`;
+    await sb.from('estado_log').insert({ busqueda_id: nueva.id, texto: textoOrigen, fecha: today() });
+    try {
+        await sb.from('historial').insert({ busqueda_id: nueva.id, texto: textoOrigen, fecha: new Date().toISOString() });
+    } catch (e) { console.warn('No se pudo copiar historial:', e); }
+    let { error: errUpd } = await sb.from('busquedas').update({ status: 'Sustituida' }).eq('id', id);
+    if (errUpd) ({ error: errUpd } = await sb.from('busquedas').update({ status: 'Cerrada' }).eq('id', id));
+    await loadData(id); await agregarBusquedaEnMemoria(nueva.id); refreshView();
+    toast('Búsqueda reabierta como ' + nueva.numero + ' (conteo continuado) ✓');
+}
+
+async function eliminar(id) {
+    if (!isAdmin()) { toast('Solo un administrador puede eliminar búsquedas', true); return; }
+    if (!(await confirmar('¿Eliminar esta búsqueda? Esta acción no se puede deshacer.'))) return;
+    let { data: borradas, error } = await sb.from('busquedas').delete().eq('id', id).select('id');
+    // 23503 = la búsqueda tiene datos relacionados y la clave foránea no borra en cascada:
+    // se borran primero candidatos, comentarios, psicotécnicos, etc. y se reintenta.
+    if (error && error.code === '23503') {
+        const archivos = busquedas.find(b => b.id === id)?.archivos || [];
+        if (archivos.length) await sb.storage.from('Busquedas-pdfs').remove(archivos.map(a => a.url));
+        for (const t of ['estado_log', 'candidatos', 'psicotecnicos', 'verificaciones', 'archivos', 'historial']) {
+            const { error: e } = await sb.from(t).delete().eq('busqueda_id', id);
+            if (e) { toast(`Error al borrar ${t}: ` + (e.message || e.code), true); return; }
+        }
+        ({ data: borradas, error } = await sb.from('busquedas').delete().eq('id', id).select('id'));
+    }
+    if (error) { toast('Error al eliminar: ' + (error.message || error.code), true); return; }
+    // Sin error pero sin filas borradas = la policy DELETE de Supabase no lo permite.
+    if (!borradas || borradas.length === 0) { toast('No se eliminó: falta permiso DELETE en "busquedas" (policy de Supabase)', true); return; }
+    busquedas = busquedas.filter(b => b.id !== id);
+    marcarResumenViejo();
+    refreshView(); toast('Búsqueda eliminada');
+}
+
+async function subirPDF(busquedaId, input) {
+    const file = input.files[0];
+    if (!file) return;
+    toast('Subiendo archivo...');
+    // Supabase Storage rechaza claves con tildes, ñ y algunos símbolos ("Invalid key"), y una
+    // comilla en el nombre rompía el onclick de abrir/eliminar: la ruta usa un nombre saneado
+    // y el nombre original queda solo para mostrar.
+    const nombreSeguro = file.name.normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^A-Za-z0-9._-]+/g, '_');
+    const path = `${busquedaId}/${Date.now()}_${nombreSeguro}`;
+    const { error: upErr } = await sb.storage.from('Busquedas-pdfs').upload(path, file);
+    if (upErr) { toast('Error al subir: ' + upErr.message, true); input.value = ''; return; }
+    const { data: { session } } = await sb.auth.getSession();
+    if (!session) { toast('La sesión venció: volvé a ingresar', true); return; }
+    const { error: insErr } = await sb.from('archivos').insert({ busqueda_id: busquedaId, nombre: file.name, url: path, subido_por: session.user.id });
+    if (insErr) {
+        await sb.storage.from('Busquedas-pdfs').remove([path]); // no dejar el archivo huérfano
+        toast('Error al registrar el archivo: ' + (insErr.message || insErr.code), true); input.value = ''; return;
+    }
+    await loadData(busquedaId); refreshBusqueda(busquedaId); toast('PDF subido ✓');
+    input.value = '';
+}
+async function abrirPDF(storagePath) {
+    const { data, error } = await sb.storage.from('Busquedas-pdfs').createSignedUrl(storagePath, 3600);
+    if (error || !data) { toast('No se pudo abrir el archivo', true); return; }
+    // Dentro de Google Sites el navegador puede bloquear la ventana nueva.
+    const w = window.open(data.signedUrl, '_blank');
+    if (!w) toast('El navegador bloqueó la ventana del archivo: permití ventanas emergentes o abrí el panel fuera de Google Sites', true);
+}
+async function eliminarPDF(archivoId, storagePath) {
+    if (!(await confirmar('¿Eliminar este archivo? Esta acción no se puede deshacer.'))) return;
+    const bid = findBusquedaId(b => (b.archivos || []).some(a => a.id === archivoId));
+    await sb.storage.from('Busquedas-pdfs').remove([storagePath]);
+    await sb.from('archivos').delete().eq('id', archivoId);
+    await loadData(bid); refreshBusqueda(bid); toast('Archivo eliminado');
+}
+
+
+</script>
+
+<script>
+// ══════════════════════════════════════════════
+//  UI.JS — exportar el informe CSV, navegación entre vistas y modales.
+// ══════════════════════════════════════════════
+// ── INFORME ──
+function renderInforme() {
+    const busquedas = datosPanel(); // resumen del historial completo (ver core.js)
+    const total       = busquedas.length;
+    const cerradas    = busquedas.filter(b => b.status === 'Cerrada' || b.status === 'Finalizada').length;
+    const staff       = busquedas.filter(b => b.tipo === 'Staff').length;
+    const fabrica     = busquedas.filter(b => b.tipo === 'Fábrica').length;
+    const coberturaStaff   = staff   ? Math.round((busquedas.filter(b => b.tipo === 'Staff'   && (b.status === 'Cerrada' || b.status === 'Finalizada')).length / staff)   * 100) : 0;
+    const coberturaFabrica = fabrica ? Math.round((busquedas.filter(b => b.tipo === 'Fábrica' && (b.status === 'Cerrada' || b.status === 'Finalizada')).length / fabrica) * 100) : 0;
+    const conIngreso  = busquedas.filter(b => b.ingreso).length;
+    const retenidos90 = busquedas.filter(b => b.ingreso && daysDiff(b.ingreso, b.fecha_baja || null) >= 90).length;
+    const tasaPermanencia = conIngreso ? Math.round((retenidos90 / conIngreso) * 100) : 0;
+    const alertas72   = busquedas.filter(alertaSectorVencido).length;
+
+    // ── Antigüedad de búsquedas abiertas: de más vieja a más nueva, para saber dónde mirar primero
+    //    (a diferencia de "Fuera de plazo" que es binario, esto ordena TODO lo abierto por urgencia) ──
+    const abiertas = busquedas
+        .filter(b => b.status === 'Proceso')
+        .map(b => ({ b, dias: daysDiff(b.inicio), lim: DEMORA_LIMITE[b.nivel] || 15 }))
+        .sort((a, c) => c.dias - a.dias);
+
+    // ── Ofertas sin decisión del sector: cuello de botella real que el código ya detecta
+    //    (datosIncompletos) pero que hasta ahora no se mostraba en ningún lado ──
+    const ofertasSinDecision = busquedas.filter(b => (b.candidatos || []).some(c => c.estado === 'Oferta') && !b.decision_sector);
+
+    // ── Quiénes ya cumplieron los 90 días hábiles (mismo corte que pasa el estado a
+    //    "Finalizada" automáticamente) — el KPI de arriba da el número, esto da los nombres ──
+    const retenidosList = busquedas
+        .filter(b => b.ingreso && daysDiff(b.ingreso, b.fecha_baja || null) >= 90)
+        .map(b => ({ b, dias: daysDiff(b.ingreso, b.fecha_baja || null) }))
+        .sort((a, c) => c.dias - a.dias);
+
+    const seccion = (titulo, sub) => `<div style="margin:28px 0 12px"><div class="section-hdr" style="font-size:12px;letter-spacing:1px">${titulo}</div><div class="tip" style="font-style:normal">${sub}</div></div>`;
+
+    document.getElementById('informe-content').innerHTML = `
+    ${seccion('Volumen y cobertura', 'Cuántas búsquedas hay en total y qué porcentaje ya se cubrió.')}
+    <div class="mini-kpi-row">
+        <div class="mini-kpi"><div class="mini-kpi-num">${total}</div><div class="mini-kpi-lbl">Total búsquedas</div></div>
+        <div class="mini-kpi"><div class="mini-kpi-num" style="color:var(--green)">${cerradas}</div><div class="mini-kpi-lbl">Cerradas / Finalizadas</div></div>
+        <div class="mini-kpi"><div class="mini-kpi-num" style="color:var(--blue)">${coberturaStaff}%</div><div class="mini-kpi-lbl">Cobertura Staff (Oficina)</div></div>
+        <div class="mini-kpi"><div class="mini-kpi-num" style="color:var(--green)">${coberturaFabrica}%</div><div class="mini-kpi-lbl">Cobertura Fábrica</div></div>
+    </div>
+
+    ${seccion('Riesgos y alertas', 'Lo que conviene revisar primero: qué se demora, qué está trabado y quién queda.')}
+    <div class="mini-kpi-row">
+        <div class="mini-kpi"><div class="mini-kpi-num" style="color:var(--red)">${alertas72}</div><div class="mini-kpi-lbl">Alertas 72hs sector</div></div>
+        <div class="mini-kpi"><div class="mini-kpi-num" style="color:${ofertasSinDecision.length ? 'var(--red)' : 'var(--green)'}">${ofertasSinDecision.length}</div><div class="mini-kpi-lbl">Ofertas sin Decisión</div></div>
+        <div class="mini-kpi"><div class="mini-kpi-num" style="color:var(--accent-dark)">${tasaPermanencia}%</div><div class="mini-kpi-lbl">Tasa de Permanencia</div></div>
+    </div>
+
+    <div style="margin-top:20px">
+        <div class="chart-card full">
+            <div class="chart-card-title"><i class="fas fa-hourglass-half"></i> Búsquedas abiertas más antiguas · ${abiertas.length}</div>
+            <div class="tip" style="display:block;margin:-8px 0 12px">Ordenadas de la más urgente a la más nueva — la columna "Días háb." en rojo ya pasó el límite normal para ese nivel de puesto.</div>
+            ${abiertas.length ? `
+            <div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse">
+                <thead><tr>${['N°', 'Puesto', 'Selector', 'Días háb.', 'Límite'].map(h => `<th style="padding:8px 10px;font-family:'DM Mono',monospace;font-size:10px;font-weight:500;text-transform:uppercase;letter-spacing:1px;color:var(--muted);border-bottom:1px solid var(--border);text-align:left">${h}</th>`).join('')}</tr></thead>
+                <tbody>${abiertas.slice(0, 10).map(({ b, dias, lim }, i) => `<tr style="background:${i % 2 === 0 ? 'var(--bg)' : 'transparent'}">
+                    <td style="padding:8px 10px;font-family:'DM Mono',monospace">${esc(b.numero)}</td>
+                    <td style="padding:8px 10px">${esc(b.puesto)}</td>
+                    <td style="padding:8px 10px;color:var(--muted)">${esc(b.selector)}</td>
+                    <td style="padding:8px 10px;font-family:'DM Mono',monospace;font-weight:700;color:${dias > lim ? 'var(--red)' : 'var(--text)'}">${dias}hd</td>
+                    <td style="padding:8px 10px;font-family:'DM Mono',monospace;color:var(--muted)">${lim}hd</td>
+                </tr>`).join('')}</tbody>
+            </table></div>
+            ${abiertas.length > 10 ? `<div style="font-size:11px;color:var(--muted);margin-top:8px">+ ${abiertas.length - 10} más — descargá el CSV de arriba para verlas todas</div>` : ''}
+            ` : `<span class="tip">No hay búsquedas en proceso</span>`}
+        </div>
+    </div>
+
+    <div style="margin-top:20px">
+        <div class="chart-card full">
+            <div class="chart-card-title"><i class="fas fa-file-signature"></i> Ofertas sin Decisión del Sector · ${ofertasSinDecision.length}</div>
+            <div class="tip" style="display:block;margin:-8px 0 12px">El candidato ya tiene una oferta hecha pero todavía no se cargó si el sector la aprobó o no.</div>
+            ${ofertasSinDecision.length ? `
+            <div>${ofertasSinDecision.map(b => `<div class="bar-row"><div class="bar-row-top"><span>${esc(b.puesto)} <span style="font-size:11px;color:var(--muted)">· ${esc(b.selector)}</span></span><span style="font-size:11px;color:var(--muted)">${esc(b.numero)}</span></div></div>`).join('')}</div>
+            ` : `<span class="tip">Sin ofertas pendientes de decisión</span>`}
+        </div>
+    </div>
+
+    <div style="margin-top:20px">
+        <div class="chart-card full">
+            <div class="chart-card-title"><i class="fas fa-user-check"></i> Cumplieron 90 Días Hábiles (Retención) · ${retenidosList.length}</div>
+            <div class="tip" style="display:block;margin:-8px 0 12px">Ingresos que ya llegaron al corte de 90 días hábiles que usa la Tasa de Permanencia de arriba.</div>
+            ${retenidosList.length ? `
+            <div style="overflow-x:auto"><table style="width:100%;min-width:640px;border-collapse:collapse">
+                <thead><tr>${['N°', 'Ingresó', 'Puesto', 'Selector', 'Fecha ingreso', 'Días háb.', 'Estado actual'].map(h => `<th style="padding:8px 10px;font-family:'DM Mono',monospace;font-size:10px;font-weight:500;text-transform:uppercase;letter-spacing:1px;color:var(--muted);border-bottom:1px solid var(--border);text-align:left">${h}</th>`).join('')}</tr></thead>
+                <tbody>${retenidosList.map(({ b, dias }, i) => `<tr style="background:${i % 2 === 0 ? 'var(--bg)' : 'transparent'}">
+                    <td style="padding:8px 10px;font-family:'DM Mono',monospace">${esc(b.numero)}</td>
+                    <td style="padding:8px 10px;font-weight:700">${esc(b.ingreso_nombre || '—')}</td>
+                    <td style="padding:8px 10px">${esc(b.puesto)}</td>
+                    <td style="padding:8px 10px;color:var(--muted)">${esc(b.selector)}</td>
+                    <td style="padding:8px 10px;font-family:'DM Mono',monospace;color:var(--muted)">${fmtFechaCorta(b.ingreso)}</td>
+                    <td style="padding:8px 10px;font-family:'DM Mono',monospace;font-weight:700;color:var(--green)">${dias}hd</td>
+                    <td style="padding:8px 10px">${b.fecha_baja ? `<span style="color:var(--red)">Se dio de baja el ${fmtFechaCorta(b.fecha_baja)}</span>` : `<span style="color:var(--green)">Activo</span>`}</td>
+                </tr>`).join('')}</tbody>
+            </table></div>
+            ` : `<span class="tip">Todavía no hay candidatos que hayan llegado a 90 días hábiles</span>`}
+        </div>
+    </div>`;
+}
+
+function csvEscape(val) {
+    if (val === null || val === undefined) return '';
+    const s = String(val);
+    return /[",;\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+}
+
+async function descargarInformeCSV() {
+    // Con la vista liviana en memoria solo hay activas + últimos meses: el informe tiene
+    // que salir completo, así que se baja el historial (paginado) justo antes de exportar.
+    // El informe sale del resumen del historial completo (función busquedas_resumen).
+    // Si esa función no está creada, se baja el historial completo como antes.
+    if (!resumenPanel) await cargarResumenPanel();
+    if (!resumenPanel && !historialCompleto) {
+        toast('Cargando historial completo para el informe…');
+        const ok = await loadDataFull(true);
+        if (!ok) return; // loadDataFull ya mostró el error
+    }
+    const busquedas = datosPanel();
+    // Filtro opcional por selector (dropdown al lado del botón) — para exportar solo lo de
+    // una persona sin tener que filtrar en Excel después de descargar todo.
+    const selectorFiltro = document.getElementById('informe-selector-filter')?.value || '';
+    const base = selectorFiltro ? busquedas.filter(b => b.selector === selectorFiltro) : busquedas;
+    const headers = ['Número','Puesto','Departamento','Tipo','Selector','Motivo','Nivel','Estado',
+        'Fecha Apertura','Enviado al Sector','Decisión del Sector','Fecha Ingreso','Ingresado','Fecha Baja',
+        'Total Proceso (hd)','Total Ajustado (hd)','Candidatos Enviados','Reabierta','Alerta 72hs','Datos Incompletos'];
+    const rows = base.map(b => {
+        const t = tramosDemora(b);
+        const ajustado = Math.max(0, t.total - descuentoJustificadoTotal(b));
+        return [
+            b.numero, b.puesto, b.depto, b.tipo, b.selector, b.motivo, b.nivel, b.status,
+            b.inicio || '', b.cp || '', b.decision_sector || '', b.ingreso || '', b.ingreso_nombre || '', b.fecha_baja || '',
+            t.total, ajustado, (b.candidatos || []).length,
+            b.reopened_from ? 'Sí' : 'No', alertaSectorVencido(b) ? 'Sí' : 'No', datosIncompletos(b) ? 'Sí' : 'No'
+        ];
+    });
+    const csv = [headers, ...rows].map(r => r.map(csvEscape).join(';')).join('\r\n');
+    const blob = new Blob(['﻿' + csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `informe_selecciones${selectorFiltro ? '_' + selectorFiltro.toLowerCase().replace(/\s+/g, '-') : ''}_${today()}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    toast('Informe descargado ✓');
+}
+
+// ── BASE DE POSTULANTES (solo admin) ──
+// Baja la tabla candidatos completa directo de Supabase (paginada: máx. 1000 filas por
+// pedido) y le suma los datos de la búsqueda. Las columnas del postulante salen de los
+// datos, así una columna nueva en la tabla aparece sola en el CSV.
+async function fetchTablaPaginada(tabla, select) {
+    const out = [];
+    for (let from = 0; ; from += 1000) {
+        const { data, error } = await conTimeout(sb.from(tabla).select(select).order('id').range(from, from + 999));
+        if (error) throw error;
+        out.push(...(data || []));
+        if (!data || data.length < 1000) break;
+    }
+    return out;
+}
+
+async function descargarBasePostulantesCSV(categoria) {
+    if (!isAdmin()) { toast('Solo administradores pueden descargar la base', true); return; }
+    toast('Descargando base de postulantes…');
+    let cands, busq;
+    try {
+        [cands, busq] = await Promise.all([
+            fetchTablaPaginada('candidatos', '*'),
+            fetchTablaPaginada('busquedas', 'id, numero, puesto, categoria, selector, status, depto')
+        ]);
+    } catch (error) {
+        console.error('Error descargando base:', error);
+        toast('Error al descargar la base: ' + mensajeError(error), true);
+        return;
+    }
+    const porId = new Map(busq.map(b => [b.id, b]));
+    // Desde la pestaña Choferes se pasa la categoría; desde Informe sale del desplegable.
+    const catFiltro = categoria || document.getElementById('base-categoria-filter')?.value || '';
+    const filas = cands.filter(c => {
+        if (!catFiltro) return true;
+        const b = porId.get(c.busqueda_id);
+        // Sin búsqueda asignada: se usa la categoría propia del postulante si la tiene.
+        const cat = b ? catOf(b) : (c.categoria === 'choferes' ? 'choferes' : 'general');
+        return cat === catFiltro;
+    });
+    if (!filas.length) { toast('No hay postulantes para exportar', true); return; }
+    const camposCand = [...new Set(filas.flatMap(c => Object.keys(c)))]
+        .filter(k => k !== 'busqueda_id' && (typeof filas.find(c => c[k] != null)?.[k] !== 'object'));
+    const headers = ['Búsqueda','Puesto búsqueda','Categoría','Selector búsqueda','Estado búsqueda','Departamento', ...camposCand];
+    const rows = filas.map(c => {
+        const b = porId.get(c.busqueda_id);
+        return [
+            b?.numero || 'Sin asignar', b?.puesto || '', b ? (catOf(b) === 'choferes' ? 'Choferes y Ayudantes' : 'Staff') : '',
+            b?.selector || '', b?.status || '', b?.depto || '',
+            ...camposCand.map(k => c[k])
+        ];
+    });
+    const csv = [headers, ...rows].map(r => r.map(csvEscape).join(';')).join('\r\n');
+    const blob = new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `base_postulantes${catFiltro ? '_' + catFiltro : ''}_${today()}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    toast(`Base descargada ✓ (${filas.length} postulantes)`);
+}
+
+function showView(v, btn) {
+    // Si el destino queda bloqueado, cae a Pipeline en vez de dejar la pantalla
+    // en blanco (initDashboard ya no renderiza Pipeline "por las dudas" antes
+    // de saber a dónde se va, así que acá tiene que resolverse el fallback).
+    if ((v === 'stats' || v === 'charts' || v === 'analisis') && !isAdmin()) {
+        toast('Acceso restringido a administradores', true);
+        v = 'pipeline'; btn = document.getElementById('nav-pipeline');
+    }
+    // 'pipeline' usa #view-pipeline (tabla); 'choferes' usa #view-fichas (tarjetas)
+    const domView = (v === 'choferes') ? 'fichas' : v;
+    ['pipeline', 'fichas', 'stats', 'charts', 'analisis', 'informe'].forEach(id => document.getElementById('view-' + id).classList.toggle('hidden', id !== domView));
+    document.querySelectorAll('.inline-nav-btn').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+    // Los chips de selector solo filtran Pipeline y Fichas — en Estadísticas/
+    // Gráficos/Análisis/Informe no hacen nada (esas vistas siempre muestran a
+    // todo el equipo), así que ahí molestan más de lo que ayudan.
+    document.getElementById('selector-chips')?.classList.toggle('hidden', vistaAislada || (v !== 'pipeline' && v !== 'choferes'));
+    const titles = {
+        pipeline: ['Pipeline de Selección', 'Control de búsquedas, seguimiento y feedback'],
+        choferes: ['Choferes y Ayudantes', 'Fichas de postulantes a chofer y ayudante'],
+        stats:    ['Estadísticas', 'Análisis de rendimiento y métricas'],
+        charts:   ['Gráficos', 'Visualizaciones interactivas del pipeline'],
+        analisis: ['Análisis por Selector', 'Conversión, retención, reaperturas, plazos y evolución mensual'],
+        informe:  ['Informe', 'Resumen y exportación de datos para reportes']
+    };
+    document.getElementById('main-title').textContent = titles[v][0];
+    document.getElementById('main-sub').textContent   = titles[v][1];
+    const fChoferSel = document.getElementById('f-chofer-resultado');
+    if (fChoferSel) fChoferSel.classList.toggle('hidden', v !== 'choferes');
+    if (v === 'pipeline' || v === 'choferes') {
+        currentCategoria = (v === 'choferes') ? 'choferes' : 'general';
+        // En vista aislada NO se resetea el filtro de selector: si no, alternar
+        // Pipeline/Choferes rompía el aislamiento y de golpe se veía (y renderizaba)
+        // el total sin filtrar de todas las búsquedas.
+        resetPaginado();
+        if (!vistaAislada) {
+            filteredIds = null;
+            selectorFiltroActivo = '';
+            renderSelectorChips();
+            ['f-tipo','f-depto','f-status','f-reabierta','f-alerta72','f-search','f-chofer-resultado'].forEach(fid => { const el = document.getElementById(fid); if (el) el.value = ''; });
+        }
+        refreshView();
+    }
+    if (VISTAS_PANEL.includes(v)) renderPanelGeneral(v);
+    else renderDataBanner();
+}
+function openModal(id = 'modal-nueva') {
+    document.getElementById(id).classList.remove('hidden');
+}
+function closeModal(id = 'modal-nueva') { document.getElementById(id).classList.add('hidden'); }
+document.querySelectorAll('.modal-bg').forEach(m => m.addEventListener('click', e => { if (e.target === m) m.classList.add('hidden'); }));
+
+
+// ══════════════════════════════════════════════
+//  DIÁLOGOS PROPIOS (reemplazan confirm() / prompt())
+// ══════════════════════════════════════════════
+// La página se ve embebida en Google Sites (iframe con sandbox): ahí el navegador
+// bloquea confirm()/prompt() y devuelven "Cancelar" al instante sin mostrar nada,
+// así que borrar, reabrir o cargar el ingreso no hacía nada. Este diálogo es HTML
+// de la propia página y funciona igual dentro y fuera del iframe.
+function dialogo({ mensaje, okTexto = 'Aceptar', peligro = false, input = null }) {
+    return new Promise(resolve => {
+        const bg = document.createElement('div');
+        bg.className = 'modal-bg';
+        bg.style.zIndex = 200;
+        bg.innerHTML = `
+            <div class="modal-box" style="max-width:440px" role="dialog" aria-modal="true">
+                <div style="font-size:14px;line-height:1.5;white-space:pre-line">${esc(mensaje)}</div>
+                ${input !== null ? `<input class="form-input" style="margin-top:12px" value="${esc(input)}">` : ''}
+                <div class="modal-footer">
+                    <button class="btn-cancel" data-r="no">Cancelar</button>
+                    <button class="btn-primary${peligro ? ' btn-danger' : ''}" data-r="si">${esc(okTexto)}</button>
+                </div>
+            </div>`;
+        const inp = bg.querySelector('input');
+        const cerrar = ok => {
+            document.removeEventListener('keydown', onKey);
+            bg.remove();
+            resolve(input !== null ? (ok ? inp.value : null) : ok);
+        };
+        const onKey = e => { if (e.key === 'Escape') cerrar(false); if (e.key === 'Enter') cerrar(true); };
+        bg.addEventListener('click', e => {
+            if (e.target === bg) cerrar(false);
+            const r = e.target.closest('[data-r]')?.dataset.r;
+            if (r) cerrar(r === 'si');
+        });
+        document.addEventListener('keydown', onKey);
+        document.body.appendChild(bg);
+        (inp || bg.querySelector('[data-r="si"]')).focus();
+    });
+}
+function confirmar(mensaje, okTexto = 'Confirmar') {
+    return dialogo({ mensaje, okTexto, peligro: /eliminar/i.test(mensaje) });
+}
+function pedirTexto(mensaje, valorInicial = '') {
+    return dialogo({ mensaje, input: valorInicial });
+}
+
+</script>
+
+<script>
+// ══════════════════════════════════════════════
+//  STATS-CHARTS.JS — pestañas de Estadísticas y Gráficos (solo admin).
+//  Usan datosPanel(): el resumen del historial completo (o lo cargado, si no está).
+// ══════════════════════════════════════════════
+// ── STATS ──
+function switchStatsTab(tab, btn) {
+    document.querySelectorAll('#view-stats .page-tab').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active'); renderStats(tab);
+}
+function renderStats(tab) {
+    const subset = tab === 'general' ? datosPanel() : datosPanel().filter(b => b.tipo === (tab === 'staff' ? 'Staff' : 'Fábrica'));
+    const total = subset.length || 1;
+    // "Rendimiento por Selector" y "Por Estado" ya no van acá — quedaban duplicados con
+    // la tabla comparativa de Gráficos → Selectores y con el KPI-row de arriba de cada
+    // pestaña, mostrando el mismo número en formatos distintos. Estadísticas se queda con
+    // lo que no está en ningún otro lado: Por Departamento, Psicotécnicos por Selector y
+    // el Resumen General.
+    const byDepto  = {}; subset.forEach(b => { byDepto[b.depto]   = (byDepto[b.depto]   || 0) + 1; });
+    const psicoBySelector = {};
+    subset.forEach(b => b.psicotecnicos.forEach(p => {
+        const k = p.selector_psico || '(sin asignar)';
+        if (!psicoBySelector[k]) psicoBySelector[k] = { total: 0, apto: 0, noApto: 0 };
+        psicoBySelector[k].total++;
+        if (p.resultado === 'Apto') psicoBySelector[k].apto++;
+        if (p.resultado === 'No Apto') psicoBySelector[k].noApto++;
+    }));
+    const totalPsicoSub = subset.reduce((a, b) => a + b.psicotecnicos.length, 0);
+    const deptoHtml = Object.entries(byDepto).map(([name, c]) => {
+        const p = Math.round((c / total) * 100);
+        return `<div class="bar-row"><div class="bar-row-top"><span>${esc(name)}</span><span>${c} (${p}%)</span></div><div class="bar-track"><div class="bar-fill" style="width:${p}%"></div></div></div>`;
+    }).join('');
+    const psicoSelHtml = Object.entries(psicoBySelector).length > 0
+        ? Object.entries(psicoBySelector).sort((a, b) => b[1].total - a[1].total).map(([sel, d]) => {
+            const p = Math.round((d.total / Math.max(totalPsicoSub, 1)) * 100);
+            return `<div class="bar-row"><div class="bar-row-top"><span>${esc(sel)}</span><span>${d.total} psico · ${d.apto} aptos · ${d.noApto} no aptos</span></div><div class="bar-track"><div class="bar-fill bar-fill-staff" style="width:${p}%"></div></div></div>`;
+        }).join('')
+        : '<span class="tip">Sin datos de psicotécnicos asignados</span>';
+    document.getElementById('stats-content').innerHTML = `
+        <div class="stats-grid">
+            <div class="stat-card"><div class="stat-card-title">Por Departamento</div>${deptoHtml || '<span class="tip">Sin datos</span>'}</div>
+            <div class="stat-card"><div class="stat-card-title"><i class="fas fa-brain" style="margin-right:5px;color:var(--blue)"></i>Psicotécnicos por Selector</div>${psicoSelHtml}</div>
+            <div class="stat-card"><div class="stat-card-title">Resumen General</div>
+                <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
+                    <div style="text-align:center;padding:14px;background:var(--bg);border-radius:8px"><div style="font-family:'Fraunces',serif;font-size:27px;font-weight:700">${subset.length}</div><div style="font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.8px;margin-top:2px">Búsquedas</div></div>
+                    <div style="text-align:center;padding:14px;background:var(--bg);border-radius:8px"><div style="font-family:'Fraunces',serif;font-size:27px;font-weight:700;color:var(--green)">${subset.filter(b => b.status === 'Cerrada' || b.status === 'Finalizada').length}</div><div style="font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.8px;margin-top:2px">Cerradas/Fin.</div></div>
+                    <div style="text-align:center;padding:14px;background:var(--bg);border-radius:8px"><div style="font-family:'Fraunces',serif;font-size:27px;font-weight:700;color:var(--blue)">${subset.filter(b => b.status === 'Proceso').length}</div><div style="font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.8px;margin-top:2px">En Proceso</div></div>
+                    <div style="text-align:center;padding:14px;background:var(--bg);border-radius:8px"><div style="font-family:'Fraunces',serif;font-size:27px;font-weight:700;color:var(--orange)">${subset.reduce((a, b) => a + b.candidatos.length, 0)}</div><div style="font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.8px;margin-top:2px">Candidatos</div></div>
+                    <div style="text-align:center;padding:14px;background:var(--bg);border-radius:8px"><div style="font-family:'Fraunces',serif;font-size:27px;font-weight:700;color:var(--blue)">${subset.reduce((a, b) => a + b.psicotecnicos.length, 0)}</div><div style="font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.8px;margin-top:2px">Psicotécnicos</div></div>
+                </div>
+            </div>
+        </div>`;
+}
+
+// ── GRÁFICOS ──
+let chartInstances = {};
+function destroyCharts() { Object.values(chartInstances).forEach(c => { try { c.destroy(); } catch (e) {} }); chartInstances = {}; }
+function switchChartsTab(tab, btn) { document.querySelectorAll('#view-charts .page-tab').forEach(b => b.classList.remove('active')); btn.classList.add('active'); renderCharts(tab); }
+function renderCharts(tab) {
+    // Si el CDN de Chart.js no cargó (red/bloqueador), avisar en vez de romper la pestaña.
+    if (typeof Chart === 'undefined') { document.getElementById('charts-content').innerHTML = '<span class="tip">No se pudo cargar la librería de gráficos (Chart.js). Revisá la conexión o un bloqueador y recargá.</span>'; return; }
+    destroyCharts(); if (tab === 'general') renderChartsGeneral(); else if (tab === 'tiempo') renderChartsTiempo(); else if (tab === 'selectores') renderChartsSelectores(); }
+
+function renderChartsGeneral() {
+    const cerradas    = datosPanel().filter(b => b.status === 'Cerrada' || b.status === 'Finalizada').length;
+    const proceso     = datosPanel().filter(b => b.status === 'Proceso').length;
+    const pausadas    = datosPanel().filter(b => b.status === 'Pausada').length;
+    const finalizadas = datosPanel().filter(b => b.status === 'Finalizada').length;
+    const tasaCierre  = Math.round((cerradas / Math.max(datosPanel().length, 1)) * 100);
+    const totalCands  = datosPanel().reduce((a, b) => a + b.candidatos.length, 0);
+    const byStatus    = {}; datosPanel().forEach(b => { byStatus[b.status] = (byStatus[b.status] || 0) + 1; });
+    const staff       = datosPanel().filter(b => b.tipo === 'Staff').length;
+    const fabrica     = datosPanel().filter(b => b.tipo === 'Fábrica').length;
+    const byMotivo    = {}; datosPanel().forEach(b => { byMotivo[b.motivo] = (byMotivo[b.motivo] || 0) + 1; });
+    const byDepto     = {}; datosPanel().forEach(b => { byDepto[b.depto]   = (byDepto[b.depto]   || 0) + 1; });
+    const byNivel     = {}; datosPanel().forEach(b => { byNivel[b.nivel]   = (byNivel[b.nivel]   || 0) + 1; });
+    const permData    = datosPanel().filter(b => b.ingreso).map(b => ({
+        nombre: (b.ingreso_nombre && b.ingreso_nombre.trim()) ? b.ingreso_nombre : (b.puesto || '(sin nombre)'),
+        dias: daysDiff(b.ingreso, b.fecha_baja || null), puesto: b.puesto
+    })).sort((a, b) => b.dias - a.dias);
+    // Distribución por rango en vez de una barra por persona: con pocos ingresos una
+    // barra por persona se lee bien, pero no escala — con cientos de ingresos se vuelve
+    // una lista infinita. Los rangos están alineados al corte real de 90 días hábiles
+    // (el mismo que define "Finalizada"), no a meses genéricos — así el bloque de 90+
+    // coincide visualmente con quién ya "cumplió" retención.
+    const permRangos  = { '0–29hd': 0, '30–59hd': 0, '60–89hd': 0, '90–119hd (cumplió)': 0, '120hd+ (cumplió)': 0 };
+    permData.forEach(p => {
+        if (p.dias < 30) permRangos['0–29hd']++;
+        else if (p.dias < 60) permRangos['30–59hd']++;
+        else if (p.dias < 90) permRangos['60–89hd']++;
+        else if (p.dias < 120) permRangos['90–119hd (cumplió)']++;
+        else permRangos['120hd+ (cumplió)']++;
+    });
+    // Lo accionable no es ver a TODOS, es ver a los de menor permanencia (riesgo de fuga temprana).
+    const permMenorPermanencia = [...permData].sort((a, b) => a.dias - b.dias).slice(0, 5);
+
+    // ── Tasa de cobertura (búsquedas cerradas/finalizadas sobre el total) — Staff = personal de Oficina ──
+    const coberturaStaff   = staff   ? Math.round((datosPanel().filter(b => b.tipo === 'Staff'   && (b.status === 'Cerrada' || b.status === 'Finalizada')).length / staff)   * 100) : 0;
+    const coberturaFabrica = fabrica ? Math.round((datosPanel().filter(b => b.tipo === 'Fábrica' && (b.status === 'Cerrada' || b.status === 'Finalizada')).length / fabrica) * 100) : 0;
+
+    // ── Tasa de permanencia: % de ingresados que llegaron a los 90 días hábiles en la empresa ──
+    const conIngreso    = datosPanel().filter(b => b.ingreso).length;
+    const retenidos90   = datosPanel().filter(b => b.ingreso && daysDiff(b.ingreso, b.fecha_baja || null) >= 90).length;
+    const tasaPermanencia = conIngreso ? Math.round((retenidos90 / conIngreso) * 100) : 0;
+
+    // ── Demora promedio por nivel (Otros / Jefe-Encargado / Gerente-Director) ──
+    const NIVELES = ['Otros', 'Jefe/Encargado', 'Gerente/Director'];
+    const demoraPorNivel = NIVELES.map(n => {
+        const items = datosPanel().filter(b => (b.nivel || 'Otros') === n);
+        const dl = items.map(b => b.cp ? daysDiff(b.inicio, b.cp) : (b.ingreso ? daysDiff(b.inicio, b.ingreso) : daysDiff(b.inicio)));
+        const avg = dl.length ? Math.round(dl.reduce((a, c) => a + c, 0) / dl.length) : 0;
+        return { nivel: n, avg, limite: DEMORA_LIMITE[n] || 15, count: items.length };
+    });
+
+    document.getElementById('charts-content').innerHTML = `
+    <div class="mini-kpi-row">
+        <div class="mini-kpi"><div class="mini-kpi-num">${datosPanel().length}</div><div class="mini-kpi-lbl">Total</div><div class="mini-kpi-sub">${proceso} en curso · ${pausadas} pausadas</div></div>
+        <div class="mini-kpi"><div class="mini-kpi-num" style="color:var(--green)">${tasaCierre}%</div><div class="mini-kpi-lbl">Tasa de Cierre</div><div class="mini-kpi-sub">${cerradas} de ${datosPanel().length}</div></div>
+        <div class="mini-kpi"><div class="mini-kpi-num" style="color:var(--orange)">${totalCands}</div><div class="mini-kpi-lbl">Candidatos</div><div class="mini-kpi-sub">⌀ ${(totalCands / Math.max(datosPanel().length, 1)).toFixed(1)} por búsqueda</div></div>
+        <div class="mini-kpi"><div class="mini-kpi-num" style="color:#92400e">${finalizadas}</div><div class="mini-kpi-lbl">Finalizadas</div><div class="mini-kpi-sub">≥ 90 días háb. en empresa</div></div>
+    </div>
+    <div style="margin-top:20px">
+        <div class="chart-card">
+            <div class="chart-card-title"><i class="fas fa-bullseye"></i> Cobertura y Permanencia</div>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:24px;flex-wrap:wrap">
+                <div>
+                    <div class="section-hdr" style="margin-bottom:8px">Tasa de cobertura (cerradas/finalizadas sobre el total)</div>
+                    <div class="bar-row"><div class="bar-row-top"><span>Total</span><span>${tasaCierre}%</span></div><div class="bar-track"><div class="bar-fill" style="width:${tasaCierre}%"></div></div></div>
+                    <div class="bar-row"><div class="bar-row-top"><span>Staff (Oficina)</span><span>${coberturaStaff}%</span></div><div class="bar-track"><div class="bar-fill bar-fill-staff" style="width:${coberturaStaff}%"></div></div></div>
+                    <div class="bar-row"><div class="bar-row-top"><span>Fábrica</span><span>${coberturaFabrica}%</span></div><div class="bar-track"><div class="bar-fill bar-fill-fab" style="width:${coberturaFabrica}%"></div></div></div>
+                </div>
+                <div style="text-align:center;display:flex;flex-direction:column;justify-content:center;align-items:center">
+                    ${conIngreso > 0 ? `<div style="position:relative;width:130px;height:130px"><canvas id="ch-permpct"></canvas>
+                        <div style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-family:'Fraunces',serif;font-size:25px;font-weight:700;color:var(--accent-dark)">${tasaPermanencia}%</div>
+                    </div>` : `<div style="font-family:'Fraunces',serif;font-size:39px;font-weight:700;color:var(--accent-dark)">${tasaPermanencia}%</div>`}
+                    <div class="mini-kpi-lbl" style="margin-top:4px">Tasa de Permanencia</div>
+                    <div class="mini-kpi-sub">${retenidos90} de ${conIngreso} ingresos llegaron a 90 días háb.</div>
+                </div>
+            </div>
+        </div>
+    </div>
+    <div class="charts-grid-2" style="margin-top:20px">
+        <div class="chart-card"><div class="chart-card-title"><i class="fas fa-tag"></i> Por Motivo</div><div class="chart-wrap-sm"><canvas id="ch-motivo"></canvas></div></div>
+        <div class="chart-card"><div class="chart-card-title"><i class="fas fa-layer-group"></i> Por Nivel</div><div class="chart-wrap-sm"><canvas id="ch-nivel"></canvas></div></div>
+    </div>
+    <div style="margin-top:20px">
+        <div class="chart-card">
+            <div class="chart-card-title"><i class="fas fa-stopwatch"></i> Demora Promedio por Nivel del Puesto (días hábiles)</div>
+            <div class="chart-wrap"><canvas id="ch-demora-nivel"></canvas></div>
+        </div>
+    </div>
+    <div style="margin-top:20px">
+        <div class="chart-card">
+            <div class="chart-card-title"><i class="fas fa-user-clock"></i> Distribución de Permanencia (días hábiles en empresa) · ${permData.length} ingresos</div>
+            ${permData.length > 0 ? `
+            <div class="chart-wrap"><canvas id="ch-perm"></canvas></div>
+            <div style="margin-top:16px">
+                <div class="section-hdr" style="margin-bottom:8px">Menor permanencia (posible riesgo)</div>
+                ${permMenorPermanencia.map(p => `<div class="bar-row"><div class="bar-row-top"><span>${esc(p.nombre)} <span style="font-size:11px;color:var(--muted)">· ${esc(p.puesto)}</span></span><span style="font-family:'DM Mono',monospace;font-weight:700;color:${p.dias < 22 ? 'var(--red)' : 'var(--muted)'}">${p.dias}hd</span></div></div>`).join('')}
+            </div>` : `<div style="padding:20px;text-align:center;color:var(--muted);font-size:12px">Sin ingresos registrados aún</div>`}
+        </div>
+    </div>`;
+
+    const palette = ['#161b24','#005f73','#2d6a4f','#ca6702','#9b2226','#b5a300','#4a1272','#0a367a'];
+    const cd = { responsive: true, maintainAspectRatio: false, plugins: { legend: { labels: { font: { family: 'DM Sans', size: 11 }, color: '#161b24' } } } };
+    const MOTIVO_COLORS = { 'Expansión': '#cfe2ff', 'Rotación': '#ffd6a5', 'SOV': '#e2d6f5', 'Reemplazo': '#d8f3dc' };
+    chartInstances['motivo'] = new Chart(document.getElementById('ch-motivo'), { type: 'doughnut', data: { labels: Object.keys(byMotivo), datasets: [{ data: Object.values(byMotivo), backgroundColor: Object.keys(byMotivo).map(m => MOTIVO_COLORS[m] || '#d8f3dc'), borderWidth: 2 }] }, options: { ...cd, cutout: '55%' } });
+    // Referencia visual de la Tasa de Permanencia: cuántos ingresos cumplieron los 90 días
+    // hábiles vs los que no (todavía) — el % de arriba ya lo dice, esto lo hace un vistazo.
+    if (conIngreso > 0) {
+        chartInstances['permpct'] = new Chart(document.getElementById('ch-permpct'), { type: 'doughnut', data: { labels: ['Cumplió 90hd', 'No llegó (aún)'], datasets: [{ data: [retenidos90, conIngreso - retenidos90], backgroundColor: ['#2d6a4fcc', '#e5e0d8'], borderColor: ['#2d6a4f', '#c9c2b5'], borderWidth: 2 }] }, options: { responsive: true, maintainAspectRatio: false, cutout: '72%', plugins: { legend: { display: false }, tooltip: { enabled: true } } } });
+    }
+    chartInstances['nivel']  = new Chart(document.getElementById('ch-nivel'),  { type: 'bar', data: { labels: Object.keys(byNivel), datasets: [{ label: 'Cantidad', data: Object.values(byNivel), backgroundColor: ['#ca6702cc','#005f73cc','#9b2226cc'], borderRadius: 6 }] }, options: { ...cd, plugins: { legend: { display: false } }, indexAxis: 'y', scales: { x: { beginAtZero: true, ticks: { precision: 0 } }, y: { grid: { display: false } } } } });
+    chartInstances['demoraNivel'] = new Chart(document.getElementById('ch-demora-nivel'), { type: 'bar', data: { labels: demoraPorNivel.map(d => `${d.nivel} (${d.count})`), datasets: [
+        { label: 'Demora promedio (hd)', data: demoraPorNivel.map(d => d.avg), backgroundColor: demoraPorNivel.map(d => d.avg > d.limite ? '#9b2226cc' : '#2d6a4fcc'), borderColor: demoraPorNivel.map(d => d.avg > d.limite ? '#9b2226' : '#2d6a4f'), borderWidth: 2, borderRadius: 6 },
+        { label: 'Límite (hd)', data: demoraPorNivel.map(d => d.limite), backgroundColor: '#7a716633', borderColor: '#7a7166', borderWidth: 2, borderRadius: 6 }
+    ] }, options: { ...cd, plugins: { legend: { labels: { font: { family: 'DM Sans', size: 11 } } } }, scales: { y: { beginAtZero: true, ticks: { precision: 0 } }, x: { grid: { display: false } } } } });
+    if (permData.length > 0) {
+        chartInstances['perm'] = new Chart(document.getElementById('ch-perm'), { type: 'bar', data: { labels: Object.keys(permRangos), datasets: [{ label: 'Personas', data: Object.values(permRangos), backgroundColor: ['#f8d7dacc','#ffe1b3cc','#fff3cdcc','#d1e7ddcc','#c3e6d3cc'], borderColor: ['#721c24','#7c3d00','#664d03','#0a3622','#0a3622'], borderWidth: 2, borderRadius: 6 }] }, options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { y: { beginAtZero: true, ticks: { precision: 0 } }, x: { grid: { display: false } } } } });
+    }
+}
+
+function renderChartsTiempo() {
+    const cerradas = datosPanel().filter(b => (b.status === 'Cerrada' || b.status === 'Finalizada') && b.ingreso);
+    const diasList = cerradas.map(b => daysDiff(b.inicio, b.ingreso));
+    const avgDias  = diasList.length ? Math.round(diasList.reduce((a, c) => a + c, 0) / diasList.length) : 0;
+    const minDias  = diasList.length ? Math.min(...diasList) : 0;
+    const maxDias  = diasList.length ? Math.max(...diasList) : 0;
+    const rangos   = { '0–7hd': 0, '8–14hd': 0, '15–22hd': 0, '23–30hd': 0, '+30hd': 0 };
+    diasList.forEach(d => { if (d <= 7) rangos['0–7hd']++; else if (d <= 14) rangos['8–14hd']++; else if (d <= 22) rangos['15–22hd']++; else if (d <= 30) rangos['23–30hd']++; else rangos['+30hd']++; });
+    const bySel = {};
+    cerradas.forEach(b => { if (!bySel[b.selector]) bySel[b.selector] = []; bySel[b.selector].push(daysDiff(b.inicio, b.ingreso)); });
+    const selAvg = Object.entries(bySel).map(([s, d]) => ({ sel: s, avg: Math.round(d.reduce((a, c) => a + c, 0) / d.length) })).sort((a, b) => a.avg - b.avg);
+    const byNivel = {};
+    cerradas.forEach(b => { if (!byNivel[b.nivel]) byNivel[b.nivel] = []; byNivel[b.nivel].push(daysDiff(b.inicio, b.ingreso)); });
+    const nivelAvg = Object.entries(byNivel).map(([n, d]) => ({ nivel: n, avg: Math.round(d.reduce((a, c) => a + c, 0) / d.length), limite: DEMORA_LIMITE[n] || 15 }));
+
+    // ── Ranking de cierres: más rápidas y más lentas (misma lista, ordenada una vez) ──
+    const rankingRows = [...cerradas].sort((a, b) => daysDiff(a.inicio, a.ingreso) - daysDiff(b.inicio, b.ingreso));
+    const rankRowHtml = (b, i) => {
+        const d = daysDiff(b.inicio, b.ingreso), lim = DEMORA_LIMITE[b.nivel] || 15;
+        return `<div class="rank-row"><span class="rank-pos">#${i + 1}</span><span class="rank-name">${esc(b.puesto)} <span style="font-size:11px;color:var(--muted)">· ${esc(b.selector)}</span></span><span class="rank-stat" style="color:${d <= lim ? 'var(--green)' : 'var(--red)'}">${d}hd</span><span style="font-size:11px;color:var(--muted);margin-left:6px">lim. ${lim}hd</span></div>`;
+    };
+
+    // ── % de búsquedas cerradas dentro de plazo vs excedidas ──
+    const enTiempo    = cerradas.filter(b => daysDiff(b.inicio, b.ingreso) <= (DEMORA_LIMITE[b.nivel] || 15)).length;
+    const excedidas   = cerradas.length - enTiempo;
+    const pctEnTiempo = cerradas.length ? Math.round((enTiempo / cerradas.length) * 100) : 0;
+
+    // ── Demora: cuánto tardó el equipo de Selección (envío al sector) vs el cliente interno (decisión del sector), por selector ──
+    const bySelDemora = {};
+    datosPanel().forEach(b => {
+        const t = tramosDemora(b);
+        if (t.t2NA) return;
+        if (!bySelDemora[b.selector]) bySelDemora[b.selector] = { t1: [], t2: [] };
+        if (!t.t1Run) bySelDemora[b.selector].t1.push(t.t1);
+        if (!t.t2Run) bySelDemora[b.selector].t2.push(t.t2);
+    });
+    const demoraEquipoCliente = Object.entries(bySelDemora).map(([sel, d]) => ({
+        sel,
+        equipo:  d.t1.length ? Math.round(d.t1.reduce((a, c) => a + c, 0) / d.t1.length) : 0,
+        cliente: d.t2.length ? Math.round(d.t2.reduce((a, c) => a + c, 0) / d.t2.length) : 0
+    }));
+
+    document.getElementById('charts-content').innerHTML = `
+    <div class="mini-kpi-row">
+        <div class="mini-kpi"><div class="mini-kpi-num">${avgDias}hd</div><div class="mini-kpi-lbl">Tiempo promedio</div><div class="mini-kpi-sub">${cerradas.length} búsquedas cerradas</div></div>
+        <div class="mini-kpi"><div class="mini-kpi-num" style="color:var(--green)">${minDias}hd</div><div class="mini-kpi-lbl">Más rápida</div></div>
+        <div class="mini-kpi"><div class="mini-kpi-num" style="color:var(--red)">${maxDias}hd</div><div class="mini-kpi-lbl">Más lenta</div></div>
+        <div class="mini-kpi"><div class="mini-kpi-num" style="color:var(--orange)">${datosPanel().filter(b => { const d = daysDiff(b.inicio); return d > (DEMORA_LIMITE[b.nivel] || 15) && b.status === 'Proceso'; }).length}</div><div class="mini-kpi-lbl">Fuera de plazo</div></div>
+        <div class="mini-kpi"><div class="mini-kpi-num" style="color:var(--green)">${pctEnTiempo}%</div><div class="mini-kpi-lbl">Cerradas en tiempo</div><div class="mini-kpi-sub">${enTiempo} en tiempo · ${excedidas} excedidas</div></div>
+    </div>
+    <div style="font-size:11px;color:var(--muted);margin-bottom:12px;padding:6px 12px;background:var(--surface);border:1px solid var(--border);border-radius:6px;display:inline-block">
+        <i class="fas fa-info-circle"></i> Todos los tiempos expresados en <strong>días hábiles (hd)</strong> — lunes a viernes
+    </div>
+    <div class="charts-grid">
+        <div class="chart-card"><div class="chart-card-title"><i class="fas fa-clock"></i> Distribución de Tiempos de Cierre (días hábiles)</div><div class="chart-wrap"><canvas id="ch-dist"></canvas></div></div>
+        <div class="chart-card"><div class="chart-card-title"><i class="fas fa-user-clock"></i> Tiempo Prom. por Selector (días hábiles)</div><div class="chart-wrap"><canvas id="ch-seltime"></canvas></div></div>
+        <div class="chart-card full"><div class="chart-card-title"><i class="fas fa-layer-group"></i> Tiempo Real vs Límite por Nivel (días hábiles)</div><div class="chart-wrap"><canvas id="ch-nivellib"></canvas></div></div>
+        <div class="chart-card"><div class="chart-card-title"><i class="fas fa-check-double"></i> % En Tiempo vs Excedidas</div><div class="chart-wrap-sm"><canvas id="ch-entiempo"></canvas></div></div>
+        <div class="chart-card full"><div class="chart-card-title"><i class="fas fa-people-arrows"></i> Demora: Equipo (envío al sector) vs Cliente Interno (decisión del sector)</div><div class="chart-wrap"><canvas id="ch-equipocliente"></canvas></div></div>
+    </div>
+    <div class="charts-grid-2" style="margin-top:20px">
+        <div class="chart-card"><div class="chart-card-title"><i class="fas fa-list-ol"></i> Ranking más rápidas</div>
+        <div>${rankingRows.slice(0, 6).map(rankRowHtml).join('')}</div>
+        </div>
+        <div class="chart-card"><div class="chart-card-title"><i class="fas fa-triangle-exclamation"></i> Ranking más lentas</div>
+        <div>${[...rankingRows].reverse().slice(0, 6).map(rankRowHtml).join('')}</div>
+        </div>
+    </div>`;
+    chartInstances['dist']     = new Chart(document.getElementById('ch-dist'),     { type: 'bar', data: { labels: Object.keys(rangos), datasets: [{ label: 'Búsquedas', data: Object.values(rangos), backgroundColor: ['#d1e7dd','#cfe2ff','#fff3cd','#ffd6a5','#f8d7da'], borderColor: ['#0a3622','#0a367a','#664d03','#7c3d00','#721c24'], borderWidth: 2, borderRadius: 6 }] }, options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { y: { beginAtZero: true, ticks: { precision: 0 } }, x: { grid: { display: false } } } } });
+    chartInstances['seltime']  = new Chart(document.getElementById('ch-seltime'),  { type: 'bar', data: { labels: selAvg.map(s => s.sel), datasets: [{ label: 'Días háb. promedio', data: selAvg.map(s => s.avg), backgroundColor: selAvg.map(s => s.avg > 14 ? '#f8d7da' : '#d1e7dd'), borderColor: selAvg.map(s => s.avg > 14 ? '#721c24' : '#0a3622'), borderWidth: 2, borderRadius: 6 }] }, options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { y: { beginAtZero: true, ticks: { precision: 0 } }, x: { grid: { display: false } } } } });
+    chartInstances['nivellib'] = new Chart(document.getElementById('ch-nivellib'), { type: 'bar', data: { labels: nivelAvg.map(n => n.nivel), datasets: [{ label: 'Tiempo real (hd)', data: nivelAvg.map(n => n.avg), backgroundColor: '#005f73cc', borderRadius: 4 }, { label: 'Límite establecido (hd)', data: nivelAvg.map(n => n.limite), backgroundColor: '#9b222633', borderColor: '#9b2226', borderWidth: 2, borderRadius: 4 }] }, options: { responsive: true, maintainAspectRatio: false, scales: { y: { beginAtZero: true, ticks: { precision: 0 } }, x: { grid: { display: false } } } } });
+    chartInstances['entiempo'] = new Chart(document.getElementById('ch-entiempo'), { type: 'doughnut', data: { labels: ['En tiempo', 'Excedidas'], datasets: [{ data: [enTiempo, excedidas], backgroundColor: ['#2d6a4fcc', '#9b2226cc'], borderColor: ['#2d6a4f', '#9b2226'], borderWidth: 2 }] }, options: { responsive: true, maintainAspectRatio: false, cutout: '55%', plugins: { legend: { labels: { font: { family: 'DM Sans', size: 11 } } } } } });
+    chartInstances['equipocliente'] = new Chart(document.getElementById('ch-equipocliente'), { type: 'bar', data: { labels: demoraEquipoCliente.map(d => d.sel), datasets: [
+        { label: 'Equipo (envío al sector)', data: demoraEquipoCliente.map(d => d.equipo), backgroundColor: '#005f73cc', borderColor: '#005f73', borderWidth: 2, borderRadius: 6 },
+        { label: 'Cliente interno (decisión del sector)', data: demoraEquipoCliente.map(d => d.cliente), backgroundColor: '#ca6702cc', borderColor: '#ca6702', borderWidth: 2, borderRadius: 6 }
+    ] }, options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { labels: { font: { family: 'DM Sans', size: 11 } } } }, scales: { y: { beginAtZero: true, ticks: { precision: 0 } }, x: { grid: { display: false } } } } });
+}
+
+function renderChartsSelectores() {
+    const data = {};
+    SELECTORES.forEach(s => { data[s] = { total: 0, cerradas: 0, proceso: 0, candidatos: 0, psico: 0, psico_realizado: 0, dias: [] }; });
+    datosPanel().forEach(b => {
+        if (!data[b.selector]) return;
+        data[b.selector].total++;
+        if (b.status === 'Cerrada' || b.status === 'Finalizada') { data[b.selector].cerradas++; if (b.ingreso) data[b.selector].dias.push(daysDiff(b.inicio, b.ingreso)); }
+        if (b.status === 'Proceso') data[b.selector].proceso++;
+        data[b.selector].candidatos += b.candidatos.length;
+        data[b.selector].psico += b.psicotecnicos.length;
+        b.psicotecnicos.forEach(p => { if (p.selector_psico && data[p.selector_psico]) data[p.selector_psico].psico_realizado++; });
+    });
+    const activos      = SELECTORES.filter(s => data[s].total > 0);
+    const avgDiasPerSel = activos.map(s => data[s].dias.length ? Math.round(data[s].dias.reduce((a, c) => a + c, 0) / data[s].dias.length) : 0);
+    document.getElementById('charts-content').innerHTML = `
+    <div class="mini-kpi-row">${activos.map(s => `<div class="mini-kpi"><div class="mini-kpi-num">${data[s].total}</div><div class="mini-kpi-lbl">${esc(s)}</div><div class="mini-kpi-sub">${data[s].cerradas} cerradas · ${data[s].proceso} en curso</div></div>`).join('')}</div>
+    <div class="charts-grid">
+        <div class="chart-card"><div class="chart-card-title"><i class="fas fa-briefcase"></i> Búsquedas por Selector</div><div class="chart-wrap"><canvas id="ch-seltotal"></canvas></div></div>
+        <div class="chart-card"><div class="chart-card-title"><i class="fas fa-check-circle"></i> Tasa de Cierre</div><div class="chart-wrap"><canvas id="ch-seltasa"></canvas></div></div>
+        <div class="chart-card"><div class="chart-card-title"><i class="fas fa-users"></i> Candidatos enviados</div><div class="chart-wrap"><canvas id="ch-selcand"></canvas></div></div>
+        <div class="chart-card"><div class="chart-card-title"><i class="fas fa-brain"></i> Psicotécnicos realizados</div><div class="chart-wrap"><canvas id="ch-selpsico"></canvas></div></div>
+    </div>
+    <div style="margin-top:20px"><div class="chart-card full"><div class="chart-card-title"><i class="fas fa-table"></i> Panel comparativo</div>
+        <div style="overflow-x:auto"><table style="width:100%;min-width:700px;border-collapse:collapse">
+            <thead><tr>${['Selector','Total','Cerradas','En proceso','Candidatos','Psico en búsqueda','Psico realizados','⌀ días háb. cierre'].map(h => `<th style="padding:10px 14px;font-family:'DM Mono',monospace;font-size:11px;font-weight:500;text-transform:uppercase;letter-spacing:1px;color:var(--muted);border-bottom:1px solid var(--border);text-align:left">${h}</th>`).join('')}</tr></thead>
+            <tbody>${activos.map((s, i) => `<tr style="background:${i % 2 === 0 ? 'var(--bg)' : 'transparent'}">
+                <td style="padding:10px 14px;font-weight:700">${esc(s)}</td>
+                <td style="padding:10px 14px;font-family:'DM Mono',monospace">${data[s].total}</td>
+                <td style="padding:10px 14px;font-family:'DM Mono',monospace;color:var(--green);font-weight:700">${data[s].cerradas}</td>
+                <td style="padding:10px 14px;font-family:'DM Mono',monospace;color:var(--blue)">${data[s].proceso}</td>
+                <td style="padding:10px 14px;font-family:'DM Mono',monospace;color:var(--orange)">${data[s].candidatos}</td>
+                <td style="padding:10px 14px;font-family:'DM Mono',monospace;color:var(--blue)">${data[s].psico}</td>
+                <td style="padding:10px 14px;font-family:'DM Mono',monospace;color:var(--blue);font-weight:700">${data[s].psico_realizado || '—'}</td>
+                <td style="padding:10px 14px;font-family:'DM Mono',monospace;color:${avgDiasPerSel[i] > 20 ? 'var(--red)' : 'var(--green)'};font-weight:700">${avgDiasPerSel[i] || '—'}hd</td>
+            </tr>`).join('')}</tbody>
+        </table></div>
+    </div></div>`;
+    const colors = ['#161b24','#005f73','#2d6a4f','#ca6702','#9b2226'];
+    const cOpts = { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { y: { beginAtZero: true, ticks: { precision: 0, font: { family: 'DM Mono', size: 10 } }, grid: { color: '#e5e0d8' } }, x: { ticks: { font: { family: 'DM Sans', size: 11 } }, grid: { display: false } } } };
+    chartInstances['seltotal'] = new Chart(document.getElementById('ch-seltotal'), { type: 'bar', data: { labels: activos, datasets: [{ label: 'Total',          data: activos.map(s => data[s].total),          backgroundColor: colors.map(c => c + 'cc'), borderColor: colors, borderWidth: 2, borderRadius: 6 }] }, options: cOpts });
+    chartInstances['seltasa']  = new Chart(document.getElementById('ch-seltasa'),  { type: 'bar', data: { labels: activos, datasets: [{ label: 'Tasa %',         data: activos.map(s => Math.round((data[s].cerradas / Math.max(data[s].total, 1)) * 100)), backgroundColor: activos.map(s => Math.round((data[s].cerradas / Math.max(data[s].total, 1)) * 100) > 50 ? '#d1e7ddcc' : '#fff3cdcc'), borderColor: activos.map(s => Math.round((data[s].cerradas / Math.max(data[s].total, 1)) * 100) > 50 ? '#0a3622' : '#664d03'), borderWidth: 2, borderRadius: 6 }] }, options: { ...cOpts, scales: { ...cOpts.scales, y: { ...cOpts.scales.y, max: 100 } } } });
+    chartInstances['selcand']  = new Chart(document.getElementById('ch-selcand'),  { type: 'bar', data: { labels: activos, datasets: [{ label: 'Candidatos',     data: activos.map(s => data[s].candidatos),     backgroundColor: '#ca6702cc', borderColor: '#ca6702', borderWidth: 2, borderRadius: 6 }] }, options: cOpts });
+    chartInstances['selpsico'] = new Chart(document.getElementById('ch-selpsico'), { type: 'bar', data: { labels: activos, datasets: [{ label: 'Psico realizados', data: activos.map(s => data[s].psico_realizado), backgroundColor: '#005f73cc', borderColor: '#005f73', borderWidth: 2, borderRadius: 6 }] }, options: cOpts });
+}
+
+// ══════════════════════════════════════════════
+//  ANÁLISIS POR SELECTOR — pestaña aparte de Gráficos/Informe para no mezclar:
+//  conversión de candidatos, retención a 90 días hábiles, reaperturas, fuera
+//  de plazo y alertas 72hs, todo desglosado por selector, más la evolución
+//  mensual de aperturas vs ingresos efectivos.
+// ══════════════════════════════════════════════
+function renderAnalisis() {
+    if (typeof Chart === 'undefined') { document.getElementById('analisis-content').innerHTML = '<span class="tip">No se pudo cargar la librería de gráficos (Chart.js). Recargá la página.</span>'; return; }
+    const data = {};
+    SELECTORES.forEach(s => { data[s] = {
+        total: 0, candidatos: 0, ofertas: 0,
+        reaperturas: 0, conIngreso: 0, retenidos90: 0,
+        vencidas: 0, alertas72: 0
+    }; });
+    datosPanel().forEach(b => {
+        if (!data[b.selector]) return;
+        const d = data[b.selector];
+        d.total++;
+        d.candidatos += b.candidatos.length;
+        d.ofertas += b.candidatos.filter(c => c.estado === 'Oferta').length;
+        if (b.reopened_from) d.reaperturas++;
+        if (b.ingreso) {
+            d.conIngreso++;
+            if (daysDiff(b.ingreso, b.fecha_baja || null) >= 90) d.retenidos90++;
+        }
+        if (b.status === 'Proceso' && daysDiff(b.inicio) > (DEMORA_LIMITE[b.nivel] || 15)) d.vencidas++;
+        if (alertaSectorVencido(b)) d.alertas72++;
+    });
+    const activos     = SELECTORES.filter(s => data[s].total > 0);
+    const conversion  = activos.map(s => data[s].candidatos ? Math.round((data[s].ofertas    / data[s].candidatos) * 100) : 0);
+    const retencion   = activos.map(s => data[s].conIngreso ? Math.round((data[s].retenidos90 / data[s].conIngreso) * 100) : 0);
+
+    // ── Evolución mensual: aperturas (inicio) vs ingresos efectivos (ingreso), últimos 12 meses ──
+    const hoy = new Date();
+    const meses = [];
+    for (let i = 11; i >= 0; i--) {
+        const d = new Date(hoy.getFullYear(), hoy.getMonth() - i, 1);
+        meses.push({ key: `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`, label: d.toLocaleDateString('es-AR', { month: 'short', year: '2-digit' }) });
+    }
+    const aperturasPorMes = {}; const ingresosPorMes = {};
+    meses.forEach(m => { aperturasPorMes[m.key] = 0; ingresosPorMes[m.key] = 0; });
+    datosPanel().forEach(b => {
+        if (b.inicio  && b.inicio.slice(0, 7)  in aperturasPorMes) aperturasPorMes[b.inicio.slice(0, 7)]++;
+        if (b.ingreso && b.ingreso.slice(0, 7) in ingresosPorMes)  ingresosPorMes[b.ingreso.slice(0, 7)]++;
+    });
+
+    document.getElementById('analisis-content').innerHTML = `
+    <div style="font-size:11px;color:var(--muted);margin-bottom:16px;padding:6px 12px;background:var(--surface);border:1px solid var(--border);border-radius:6px;display:inline-block">
+        <i class="fas fa-info-circle"></i> Conversión = candidatos con oferta / candidatos enviados. Retención = ingresos que llegaron a 90 días hábiles en la empresa. Fuera de plazo y Alertas 72hs son del momento actual.
+    </div>
+    <div class="charts-grid">
+        <div class="chart-card"><div class="chart-card-title"><i class="fas fa-percentage"></i> Candidatos que llegan a Oferta (% de los enviados)</div><div class="chart-wrap"><canvas id="an-conversion"></canvas></div></div>
+        <div class="chart-card"><div class="chart-card-title"><i class="fas fa-user-check"></i> Retención · 90 días hábiles en empresa</div><div class="chart-wrap"><canvas id="an-retencion"></canvas></div></div>
+        <div class="chart-card"><div class="chart-card-title"><i class="fas fa-redo"></i> Reaperturas</div><div class="chart-wrap"><canvas id="an-reaperturas"></canvas></div></div>
+        <div class="chart-card"><div class="chart-card-title"><i class="fas fa-hourglass-end"></i> Fuera de Plazo (actual)</div><div class="chart-wrap"><canvas id="an-vencidas"></canvas></div></div>
+        <div class="chart-card"><div class="chart-card-title"><i class="fas fa-bell"></i> Alertas 72hs Sector</div><div class="chart-wrap"><canvas id="an-alertas"></canvas></div></div>
+    </div>
+    <div style="margin-top:20px"><div class="chart-card full">
+        <div class="chart-card-title"><i class="fas fa-chart-line"></i> Evolución Mensual — Aperturas vs Ingresos efectivos (últimos 12 meses)</div>
+        <div class="chart-wrap"><canvas id="an-evolucion"></canvas></div>
+    </div></div>
+    <div style="margin-top:20px"><div class="chart-card full"><div class="chart-card-title"><i class="fas fa-table"></i> Panel comparativo por Selector</div>
+        <div style="overflow-x:auto"><table style="width:100%;min-width:760px;border-collapse:collapse">
+            <thead><tr>${['Selector', '% con Oferta', 'Retención 90d', 'Reaperturas', 'Fuera de plazo', 'Alertas 72hs'].map(h => `<th style="padding:10px 14px;font-family:'DM Mono',monospace;font-size:11px;font-weight:500;text-transform:uppercase;letter-spacing:1px;color:var(--muted);border-bottom:1px solid var(--border);text-align:left">${h}</th>`).join('')}</tr></thead>
+            <tbody>${activos.map((s, i) => `<tr style="background:${i % 2 === 0 ? 'var(--bg)' : 'transparent'}">
+                <td style="padding:10px 14px;font-weight:700">${esc(s)}</td>
+                <td style="padding:10px 14px;font-family:'DM Mono',monospace;font-weight:700;color:${!data[s].candidatos ? 'var(--muted)' : conversion[i] >= 30 ? 'var(--green)' : 'var(--red)'}">${data[s].candidatos ? conversion[i] + '%' : '—'}</td>
+                <td style="padding:10px 14px;font-family:'DM Mono',monospace;font-weight:700;color:${!data[s].conIngreso ? 'var(--muted)' : retencion[i] >= 70 ? 'var(--green)' : 'var(--red)'}">${data[s].conIngreso ? retencion[i] + '%' : '—'}</td>
+                <td style="padding:10px 14px;font-family:'DM Mono',monospace;color:${data[s].reaperturas > 0 ? 'var(--red)' : 'var(--muted)'}">${data[s].reaperturas}</td>
+                <td style="padding:10px 14px;font-family:'DM Mono',monospace;color:${data[s].vencidas > 0 ? 'var(--red)' : 'var(--muted)'}">${data[s].vencidas}</td>
+                <td style="padding:10px 14px;font-family:'DM Mono',monospace;color:${data[s].alertas72 > 0 ? 'var(--red)' : 'var(--muted)'}">${data[s].alertas72}</td>
+            </tr>`).join('')}</tbody>
+        </table></div>
+    </div></div>`;
+
+    const cOpts = { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { y: { beginAtZero: true, ticks: { precision: 0, font: { family: 'DM Mono', size: 10 } }, grid: { color: '#e5e0d8' } }, x: { ticks: { font: { family: 'DM Sans', size: 11 } }, grid: { display: false } } } };
+    chartInstances['anConversion']  = new Chart(document.getElementById('an-conversion'),  { type: 'bar', data: { labels: activos, datasets: [{ data: conversion, backgroundColor: conversion.map(v => v >= 30 ? '#d1e7ddcc' : '#f8d7dacc'), borderColor: conversion.map(v => v >= 30 ? '#0a3622' : '#721c24'), borderWidth: 2, borderRadius: 6 }] }, options: { ...cOpts, scales: { ...cOpts.scales, y: { ...cOpts.scales.y, max: 100 } } } });
+    chartInstances['anRetencion']   = new Chart(document.getElementById('an-retencion'),   { type: 'bar', data: { labels: activos, datasets: [{ data: retencion,  backgroundColor: retencion.map(v  => v >= 70 ? '#d1e7ddcc' : '#f8d7dacc'), borderColor: retencion.map(v  => v >= 70 ? '#0a3622' : '#721c24'), borderWidth: 2, borderRadius: 6 }] }, options: { ...cOpts, scales: { ...cOpts.scales, y: { ...cOpts.scales.y, max: 100 } } } });
+    chartInstances['anReaperturas'] = new Chart(document.getElementById('an-reaperturas'), { type: 'bar', data: { labels: activos, datasets: [{ data: activos.map(s => data[s].reaperturas), backgroundColor: '#9b2226cc', borderColor: '#9b2226', borderWidth: 2, borderRadius: 6 }] }, options: cOpts });
+    chartInstances['anVencidas']    = new Chart(document.getElementById('an-vencidas'),    { type: 'bar', data: { labels: activos, datasets: [{ data: activos.map(s => data[s].vencidas),    backgroundColor: '#ca6702cc', borderColor: '#ca6702', borderWidth: 2, borderRadius: 6 }] }, options: cOpts });
+    chartInstances['anAlertas']     = new Chart(document.getElementById('an-alertas'),     { type: 'bar', data: { labels: activos, datasets: [{ data: activos.map(s => data[s].alertas72),   backgroundColor: '#9b2226cc', borderColor: '#9b2226', borderWidth: 2, borderRadius: 6 }] }, options: cOpts });
+    chartInstances['anEvolucion']   = new Chart(document.getElementById('an-evolucion'),   { type: 'line', data: { labels: meses.map(m => m.label), datasets: [
+        { label: 'Aperturas',                     data: meses.map(m => aperturasPorMes[m.key]), borderColor: '#005f73', backgroundColor: '#005f7333', borderWidth: 2, tension: 0.3, fill: true },
+        { label: 'Ingresos (cierres efectivos)',  data: meses.map(m => ingresosPorMes[m.key]),  borderColor: '#2d6a4f', backgroundColor: '#2d6a4f33', borderWidth: 2, tension: 0.3, fill: true }
+    ] }, options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { labels: { font: { family: 'DM Sans', size: 11 } } } }, scales: { y: { beginAtZero: true, ticks: { precision: 0 } }, x: { grid: { display: false } } } } });
+}
+
+</script>

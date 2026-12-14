@@ -89,7 +89,7 @@ export function createGas(srcDir) {
         Session: { getActiveUser: () => ({ getEmail: () => '' }) },
         Logger: { log: () => {} },
         DriveApp: { getFolderById: () => root, createFolder: () => root },
-        ScriptApp: { getProjectTriggers: () => [], newTrigger: () => ({ timeBased: () => ({ everyDays: () => ({ atHour: () => ({ create() {} }) }) }) }), getService: () => ({ getUrl: () => '' }) },
+        ScriptApp: { getProjectTriggers: () => [], newTrigger: () => ({ timeBased: () => ({ everyDays: () => ({ atHour: () => ({ create() {} }) }) }), forSpreadsheet: () => ({ onOpen: () => ({ create() {} }) }) }), getService: () => ({ getUrl: () => '' }) },
     };
     vm.createContext(ctx);
     for (const f of readdirSync(srcDir).filter(f => f.endsWith('.gs')).sort()) vm.runInContext(readFileSync(join(srcDir, f), 'utf8'), ctx, { filename: f });

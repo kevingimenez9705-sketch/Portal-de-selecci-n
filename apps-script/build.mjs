@@ -1,8 +1,12 @@
 // ══════════════════════════════════════════════
 //  BUILD.MJS — genera los .html de Apps Script a partir del portal original
 //  Uso (desde la raíz del repo):  node apps-script/build.mjs
-//  Lee index.html, styles.css y los .js de la raíz y escribe en apps-script/src/:
-//    Index.html, Styles.html, JS_GsClient.html, JS_Data.html, JS_Core.html, ...
+//  Lee index.html, styles.css y los .js de la raíz, y los .gs de apps-script/gs/,
+//  y escribe en apps-script/src/ los archivos listos para pegar en Apps Script:
+//    Codigo.gs   → todo el servidor
+//    Index.html  → la página (con estilos y fotos)
+//    App.html    → todo el JavaScript del portal
+//    Importar.html → diálogo de importación desde CSV / Excel
 //  Así el portal de Supabase y el de Apps Script comparten el mismo código:
 //  cualquier cambio en los .js de la raíz se lleva acá volviendo a correr esto.
 // ══════════════════════════════════════════════
@@ -48,19 +52,26 @@ function adaptJs(name, code) {
 
 function wrapScript(code) { return '<script>\n' + code + '\n</script>\n'; }
 
-// ── JS ──
-writeFileSync(join(SRC, 'JS_GsClient.html'), wrapScript(readFileSync(join(HERE, 'client', 'gs-client.js'), 'utf8')));
-for (const [file, out] of JS) writeFileSync(join(SRC, out + '.html'), wrapScript(adaptJs(file, read(file))));
+// ── Servidor: todos los .gs en un solo archivo ──
+const GS_ORDEN = ['Config', 'Code', 'Db', 'Auth', 'Storage', 'Finalizar', 'Importar', 'Migracion'];
+writeFileSync(join(SRC, 'Codigo.gs'),
+    '// Archivo generado por apps-script/build.mjs a partir de apps-script/gs/*.gs\n\n' +
+    GS_ORDEN.map(n => readFileSync(join(HERE, 'gs', n + '.gs'), 'utf8')).join('\n'));
 
-// ── CSS ──
-writeFileSync(join(SRC, 'Styles.html'), '<style>\n' + read('styles.css') + '\n</style>\n');
+// ── JS: todo en App.html ──
+const app = [wrapScript(readFileSync(join(HERE, 'client', 'gs-client.js'), 'utf8'))]
+    .concat(JS.map(([file]) => wrapScript(adaptJs(file, read(file)))));
+writeFileSync(join(SRC, 'App.html'), app.join('\n'));
+
+// ── Diálogo de importación ──
+writeFileSync(join(SRC, 'Importar.html'), readFileSync(join(HERE, 'client', 'importar-dialog.html'), 'utf8'));
 
 // ── Index ──
 let html = read('index.html');
 if (html.includes('<?')) throw new Error('build: index.html contiene "<?" (choca con los scriptlets de Apps Script)');
 html = html.replace(/\s*<link rel="preconnect" href="https:\/\/[a-z0-9]+\.supabase\.co">/, '');
 html = replaceOnce(html, /\s*<script src="https:\/\/cdn\.jsdelivr\.net\/npm\/@supabase\/supabase-js@2"><\/script>/, '', 'script de supabase-js');
-html = replaceOnce(html, '<link rel="stylesheet" href="styles.css">', "<?!= include('Styles'); ?>", 'link a styles.css');
+html = replaceOnce(html, '<link rel="stylesheet" href="styles.css">', () => '<style>\n' + read('styles.css') + '\n</style>', 'link a styles.css');
 // Fotos del equipo embebidas (Apps Script no sirve archivos estáticos).
 html = html.replace(/src="assest%20staff\/([^"]+)"/g, (_, f) => {
     const b64 = readFileSync(join(ROOT, 'assest staff', decodeURIComponent(f))).toString('base64');
@@ -68,11 +79,10 @@ html = html.replace(/src="assest%20staff\/([^"]+)"/g, (_, f) => {
 });
 const includes = [
     '<script>window.__APP_URL__ = <?= appUrl ?>;</script>',
-    "<?!= include('JS_GsClient'); ?>",
-    ...JS.map(([, out]) => `<?!= include('${out}'); ?>`),
+    "<?!= include('App'); ?>",
 ].join('\n');
 html = replaceOnce(html, /<script src="data\.js" defer><\/script>[\s\S]*?<script src="stats-charts\.js" defer><\/script>/, includes, 'bloque de <script> locales');
 if (/src="(?!https?:|data:)[^"]+"/.test(html)) console.warn('build: quedan rutas locales en index.html:', html.match(/src="(?!https?:|data:)[^"]+"/g));
 writeFileSync(join(SRC, 'Index.html'), html);
 
-console.log('OK → apps-script/src (' + (JS.length + 3) + ' archivos HTML generados)');
+console.log('OK → apps-script/src: Codigo.gs, Index.html, App.html, Importar.html, appsscript.json');

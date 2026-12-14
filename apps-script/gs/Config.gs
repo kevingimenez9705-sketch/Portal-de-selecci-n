@@ -58,6 +58,14 @@ function setup() {
   if (def && ss.getSheets().length > 1 && def.getLastRow() === 0) ss.deleteSheet(def);
   getFolder_();
   instalarTriggerDiario();
+  // Proyecto independiente (creado en script.google.com): el menú "Portal" no
+  // aparece solo en la planilla, así que se instala un trigger de apertura.
+  let vinculado = null;
+  try { vinculado = SpreadsheetApp.getActiveSpreadsheet(); } catch (e) { vinculado = null; }
+  if (!vinculado || vinculado.getId() !== ss.getId()) {
+    const ya = ScriptApp.getProjectTriggers().some(t => t.getHandlerFunction() === 'onOpen');
+    if (!ya) ScriptApp.newTrigger('onOpen').forSpreadsheet(ss).onOpen().create();
+  }
   Logger.log('Planilla: ' + ss.getUrl());
   Logger.log('Carpeta PDFs: ' + getFolder_().getUrl());
   return ss.getUrl();

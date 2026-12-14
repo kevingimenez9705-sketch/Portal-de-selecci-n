@@ -19,11 +19,14 @@ function include(name) {
 
 // ── Menú "Portal" en la planilla (si el script está vinculado a ella) ──
 function onOpen() {
+  // Funciona como trigger simple (script vinculado a la planilla) y como trigger
+  // instalable (proyecto independiente: lo instala setup()).
   SpreadsheetApp.getUi().createMenu('Portal')
     .addItem('1) Configurar (hojas, carpeta y disparador)', 'setup')
     .addItem('Crear / actualizar usuario', 'menuCrearUsuario')
     .addSeparator()
-    .addItem('Importar datos desde Supabase', 'importarDesdeSupabase')
+    .addItem('Importar desde CSV / Excel', 'menuImportarArchivo')
+    .addItem('Importar desde Supabase (opcional)', 'importarDesdeSupabase')
     .addItem('Finalizar búsquedas (90 días hábiles) ahora', 'finalizarBusquedas90Dias')
     .addToUi();
 }
