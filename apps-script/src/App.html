@@ -595,7 +595,7 @@ async function login() {
     const errEl = document.getElementById('login-error');
     errEl.style.display = 'none';
     const { error } = await sb.auth.signInWithPassword({ email, password: pass });
-    if (error) { errEl.textContent = 'Email o contraseña incorrectos'; errEl.style.display = 'block'; return; }
+    if (error) { errEl.textContent = (error.code === 'invalid_credentials' && /Invalid login/.test(error.message || '')) ? 'Email o contraseña incorrectos' : (error.message || 'Error al ingresar'); errEl.style.display = 'block'; return; }
     showHome();
 }
 

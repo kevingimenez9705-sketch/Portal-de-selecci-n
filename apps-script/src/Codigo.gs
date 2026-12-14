@@ -524,15 +524,59 @@ function requireUser_(token) {
 // ── Llamadas desde el frontend ──
 function authLogin(email, password) {
   try {
-    const p = findProfileByEmail_(email);
-    if (!p || !p.password_hash || hash_(String(password || ''), p.salt || '') !== p.password_hash) {
+    let p = findProfileByEmail_(email);
+    const pass = String(password || '');
+    // Usuario cargado a mano en la hoja "profiles" con la clave en texto en la
+    // columna "password": en el primer ingreso se reemplaza por el hash.
+    if (p && !p.password_hash && p.password != null && String(p.password) === pass && pass) p = hashearClaveManual_(p, pass);
+    else if (p && !p.id) p = hashearClaveManual_(p, null);
+    if (!p || !p.password_hash || hash_(pass, p.salt || '') !== p.password_hash) {
       Utilities.sleep(600);
-      throw dbError_('Invalid login credentials', 'invalid_credentials');
+      throw dbError_(!p ? 'No existe un usuario con ese email en la hoja profiles'
+        : (!p.password_hash && p.password == null) ? 'El usuario no tiene contraseña: usá "Portal → Crear / actualizar usuario" o escribila en la columna password'
+        : 'Invalid login credentials', 'invalid_credentials');
     }
     return JSON.stringify({ data: newSession_(p), error: null });
   } catch (e) {
     return JSON.stringify({ data: null, error: errObj_(e) });
   }
+}
+
+// Completa id/rol faltantes y, si se pasa la clave, la guarda como hash y borra la de texto.
+function hashearClaveManual_(p, pass) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    invalidate_('profiles');
+    const t = loadTable_('profiles');
+    const row = t.rows.find(x => x._row === p._row) || p;
+    const datos = {};
+    if (!row.id) datos.id = Utilities.getUuid();
+    if (!row.rol) datos.rol = 'selector';
+    if (!row.nombre) datos.nombre = row.email;
+    if (pass) { const salt = Utilities.getUuid(); datos.salt = salt; datos.password_hash = hash_(pass, salt); datos.password = null; }
+    if (Object.keys(datos).length) {
+      doUpdate_(t, [row], datos);
+      if (datos.id) { row.id = datos.id; writeRow_(t, row); } // doUpdate_ no toca el id
+      SpreadsheetApp.flush();
+    }
+    return row;
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+// Diagnóstico: ejecutar desde el editor y mirar el registro de ejecución.
+// Muestra qué planilla usa el portal y qué usuarios tienen contraseña.
+function diagnosticarLogin() {
+  const ss = getSS_();
+  Logger.log('Planilla que usa el portal: ' + ss.getUrl());
+  invalidate_('profiles');
+  const t = loadTable_('profiles');
+  Logger.log('Columnas de profiles: ' + t.headers.join(', '));
+  if (!t.rows.length) Logger.log('La hoja profiles no tiene usuarios.');
+  t.rows.forEach(p => Logger.log('Fila ' + p._row + ': email=' + p.email + ' | rol=' + p.rol + ' | id=' + (p.id ? 'ok' : 'FALTA') +
+    ' | contraseña=' + (p.password_hash ? 'ok (hash)' : p.password ? 'en texto (se convierte al ingresar)' : 'FALTA')));
 }
 
 function authSession(token) {

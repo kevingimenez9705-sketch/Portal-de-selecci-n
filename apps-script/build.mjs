@@ -44,6 +44,12 @@ function adaptJs(name, code) {
         // Cada página es una llamada a google.script.run: páginas más grandes = menos viajes.
         code = code.replace(/const CARGA_PAGINA\s*=\s*100;/, 'const CARGA_PAGINA      = 500;');
     }
+    if (name === 'core.js') {
+        // Mostrar el motivo real cuando el login falla por algo distinto a la clave.
+        code = replaceOnce(code, "if (error) { errEl.textContent = 'Email o contraseña incorrectos';",
+            "if (error) { errEl.textContent = (error.code === 'invalid_credentials' && /Invalid login/.test(error.message || '')) ? 'Email o contraseña incorrectos' : (error.message || 'Error al ingresar');",
+            'mensaje de error del login');
+    }
     code = code.replace(/location\.reload\(\)/g, 'recargarApp()');
     code = code.replace(/en Supabase/g, 'en la planilla');
     if (/<\/script/i.test(code)) throw new Error('build: ' + name + ' contiene "</script"');
