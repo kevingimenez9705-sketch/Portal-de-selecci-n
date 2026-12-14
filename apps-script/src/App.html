@@ -1549,7 +1549,7 @@ function renderFichaCard(c, b) {
                     <div class="ficha-card-meta">Selector a cargo:
                         <select class="inline-select" style="width:auto" onchange="updateCandSelector(${c.id},this.value)">
                             <option value="">— Sin asignar —</option>
-                            ${SELECTORES.map(s => `<option ${c.selector === s ? 'selected' : ''}>${s}</option>`).join('')}
+                            ${czOpcionesSelector(c.selector).map(s => `<option ${c.selector === s ? 'selected' : ''}>${s}</option>`).join('')}
                         </select>
                     </div>
                 </div>
@@ -3082,6 +3082,21 @@ const CZ_NOMBRES = {
     'Silvina': 'Silvina Croce', 'Romina': 'Romina Rigoni', 'Claudia': 'Claudia Triana', 'Soledad': 'Soledad Toledo',
     'Juan Pablo': 'Juan Pablo Alecha', 'Angel': 'Angel', 'Noelia': 'Noelia Esteban', 'Milagros': 'Milagros Bellomo',
 };
+// Selectores que ya no se ofrecen como opción (sus búsquedas se conservan y siguen
+// apareciendo en "Todas", Estadísticas e Informe).
+const CZ_INACTIVOS = ['Milagros'];
+function czSelectoresActivos() { return SELECTORES.filter(s => !CZ_INACTIVOS.includes(s)); }
+// Opciones para un desplegable: los activos + el actual si es uno inactivo (para no pisarlo).
+function czOpcionesSelector(actual) {
+    const act = czSelectoresActivos();
+    return actual && !act.includes(actual) ? [...act, actual] : act;
+}
+function czQuitarInactivos(idSelect) {
+    const el = document.getElementById(idSelect);
+    if (!el) return;
+    [...el.options].forEach(o => { if (CZ_INACTIVOS.includes(o.value || o.text)) o.remove(); });
+}
+
 function czIniciales(sel) {
     const full = (CZ_NOMBRES[sel] || sel || '').trim().split(/\s+/);
     if (!full[0]) return '··';
@@ -3116,11 +3131,12 @@ function czFecha(iso) {
 // ── Usuario ("¿quién sos?") para "Mis búsquedas" ──
 let czUsuario = '';
 try { czUsuario = localStorage.getItem('cz_usuario') || ''; } catch (e) { /* sin localStorage */ }
+if (CZ_INACTIVOS.includes(czUsuario)) czUsuario = '';
 function czRenderUsuario() {
     const sel = document.getElementById('cz-user');
     if (!sel) return;
     sel.innerHTML = `<option value="">Todo el equipo</option>` +
-        SELECTORES.map(s => `<option value="${esc(s)}" ${s === czUsuario ? 'selected' : ''}>${esc(CZ_NOMBRES[s] || s)}</option>`).join('');
+        czSelectoresActivos().map(s => `<option value="${esc(s)}" ${s === czUsuario ? 'selected' : ''}>${esc(CZ_NOMBRES[s] || s)}</option>`).join('');
     const av = document.getElementById('cz-user-av');
     if (av) av.outerHTML = czUsuario ? czAvatar(czUsuario).replace('class="cz-av', 'id="cz-user-av" class="cz-av') : '<span class="cz-av" id="cz-user-av">EQ</span>';
 }
@@ -3149,7 +3165,7 @@ function renderSelectorChips() {
         ? `<button class="selector-chip cz-chip${selectorFiltroActivo === czUsuario ? ' active' : ''}" onclick="filtrarPorSelector('${esc(czUsuario)}')">Mis búsquedas</button>`
         : '';
     const todas = `<button class="selector-chip cz-chip${!selectorFiltroActivo ? ' active' : ''}" onclick="filtrarPorSelector('')">Todas</button>`;
-    box.innerHTML = mis + todas + `<span class="cz-chip-sep"></span>` + SELECTORES.map(s => {
+    box.innerHTML = mis + todas + `<span class="cz-chip-sep"></span>` + czSelectoresActivos().map(s => {
         const n = enProceso(s);
         return `<button class="selector-chip cz-chip${selectorFiltroActivo === s ? ' active' : ''}" onclick="filtrarPorSelector('${esc(s)}')">${czAvatar(s, 'cz-av-sm')}${esc(s)}<span class="cz-chip-n">${n}</span></button>`;
     }).join('');
@@ -3305,7 +3321,7 @@ function renderRow(b) {
             <div class="cz-muted">${esc(b.depto || '')}</div>
             <div class="cz-sel">${czAvatar(b.selector)}
                 ${isLocked ? `<strong>${esc(CZ_NOMBRES[b.selector] || b.selector)}</strong>`
-                    : `<select onchange="updateField(${b.id},'selector',this.value)">${SELECTORES.map(s => `<option value="${esc(s)}" ${b.selector === s ? 'selected' : ''}>${esc(CZ_NOMBRES[s] || s)}</option>`).join('')}</select>`}
+                    : `<select onchange="updateField(${b.id},'selector',this.value)">${czOpcionesSelector(b.selector).map(s => `<option value="${esc(s)}" ${b.selector === s ? 'selected' : ''}>${esc(CZ_NOMBRES[s] || s)}</option>`).join('')}</select>`}
             </div>
             ${!isLocked ? `<input class="cz-in cz-nivel" value="${esc(b.nivel)}" list="nivel-datalist-inline" placeholder="Nivel" onchange="updateField(${b.id},'nivel',this.value)" title="Nivel del cargo (define el plazo)">` : ''}
         </td>
@@ -3401,6 +3417,11 @@ document.addEventListener('keydown', e => {
         e.preventDefault(); document.getElementById('f-search')?.focus();
     }
 });
+
+// Formularios: sin los selectores inactivos (el filtro del Informe los conserva).
+['n-selector', 'psico-selector', 'verif-selector'].forEach(czQuitarInactivos);
+const _czOpenNuevoPostulante = openNuevoPostulanteModal;
+openNuevoPostulanteModal = function () { _czOpenNuevoPostulante(); czQuitarInactivos('cand-selector'); };
 
 czRenderUsuario();
 renderSelectorChips();

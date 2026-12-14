@@ -43,6 +43,9 @@ function adaptJs(name, code) {
     if (name === 'render.js') {
         // Pipeline: de a 50 búsquedas (el resto con "Mostrar más") para que no se tilde.
         code = replaceOnce(code, 'const PIPELINE_PAGINA = 25;', 'const PIPELINE_PAGINA = 50;', 'PIPELINE_PAGINA');
+        // Fichas sin búsqueda: el desplegable de selector no ofrece los inactivos (tema.js).
+        code = replaceOnce(code, "${SELECTORES.map(s => `<option ${c.selector === s ? 'selected' : ''}>${s}</option>`).join('')}",
+            "${czOpcionesSelector(c.selector).map(s => `<option ${c.selector === s ? 'selected' : ''}>${s}</option>`).join('')}", 'selector de fichas');
     }
     if (name === 'core.js') {
         // Cada página es una llamada a google.script.run: páginas más grandes = menos viajes.
