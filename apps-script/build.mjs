@@ -60,6 +60,16 @@ function showHome() {
     document.getElementById('landing-screen').classList.add('hidden');
     goToApp();
 }
+
+// ── Apps Script: aviso visible si falla la carga o no llega ninguna búsqueda ──
+const _loadDataFullGs = loadDataFull;
+loadDataFull = async function (completo) {
+    const ok = await _loadDataFullGs(completo);
+    if (!ok) diagnosticoPortal('No se pudieron cargar las búsquedas: ' + (errorCarga || 'error desconocido'));
+    else if (!busquedas.length) diagnosticoPortal('El portal no recibió búsquedas activas ni de los últimos 6 meses. Probá "Cargar historial completo".');
+    else { const el = document.getElementById('aviso-portal'); if (el) el.remove(); }
+    return ok;
+};
 `;
     }
     code = code.replace(/location\.reload\(\)/g, 'recargarApp()');

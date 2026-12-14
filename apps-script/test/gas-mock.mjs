@@ -51,6 +51,7 @@ class Sheet {
 class SS {
     constructor() { this.sheets = []; }
     getId() { return 'ss1'; }
+    getName() { return 'Planilla test'; }
     getUrl() { return 'https://sheets/ss1'; }
     getSheetByName(n) { return this.sheets.find(s => s.name === n) || null; }
     insertSheet(n) { const s = new Sheet(n); this.sheets.push(s); return s; }

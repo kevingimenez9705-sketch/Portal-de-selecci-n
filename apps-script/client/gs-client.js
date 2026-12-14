@@ -81,6 +81,7 @@
     async function getSession() {
         if (sessionCache) return sessionCache;
         const r = await runJson('authSession', tokenStore.get() || '');
+        if (r.error) window.diagnosticoPortal('No se pudo iniciar el portal: ' + r.error.message);
         if (r.data && r.data.access_token) { tokenStore.set(r.data.access_token); sessionCache = r.data; }
         else { tokenStore.set(null); sessionCache = null; }
         return sessionCache;
@@ -131,6 +132,34 @@
             }),
         },
     };
+
+    // ── Aviso visible en pantalla (errores de carga / sin búsquedas) ──
+    window.avisoPortal = function (msg) {
+        let el = document.getElementById('aviso-portal');
+        if (!el) {
+            el = document.createElement('div');
+            el.id = 'aviso-portal';
+            el.style.cssText = 'position:fixed;left:12px;right:12px;bottom:12px;z-index:99999;background:#9b2226;color:#fff;padding:12px 16px;border-radius:10px;font:14px/1.4 sans-serif;box-shadow:0 6px 20px rgba(0,0,0,.3);white-space:pre-wrap';
+            document.body.appendChild(el);
+        }
+        el.textContent = msg;
+        const cerrar = document.createElement('button');
+        cerrar.textContent = 'Cerrar';
+        cerrar.style.cssText = 'margin-left:12px;background:#fff;color:#9b2226;border:none;border-radius:6px;padding:4px 10px;font-weight:700;cursor:pointer';
+        cerrar.onclick = () => el.remove();
+        el.appendChild(cerrar);
+        const ld = document.getElementById('loading-screen');
+        if (ld) ld.classList.add('hidden');
+    };
+    window.diagnosticoPortal = async function (detalle) {
+        let info = {};
+        try { info = JSON.parse(await run('infoPortal')); } catch (e) { info = { error: e.message || String(e) }; }
+        window.avisoPortal((detalle ? detalle + '\n' : '') +
+            'Planilla: ' + (info.planilla || '?') + ' · búsquedas en la planilla: ' + (info.busquedas ?? '?') +
+            ' · versión del código: ' + (info.version || '?') + (info.error ? '\nError del servidor: ' + info.error : ''));
+    };
+    window.addEventListener('error', e => window.avisoPortal('Error en la página: ' + (e.message || e)));
+    window.addEventListener('unhandledrejection', e => window.avisoPortal('Error: ' + ((e.reason && e.reason.message) || e.reason)));
 
     // Recargar la app: dentro del iframe de Apps Script location.reload() puede dejar
     // la página en blanco, así que se navega a la URL de la web app.

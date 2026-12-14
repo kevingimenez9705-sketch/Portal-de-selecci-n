@@ -154,56 +154,90 @@ function importarDesdePestanas() {
   props_().setProperty('SEQ_busquedas', String(maxId));
   resumen.push('Búsquedas: ' + busq.length + ' importadas desde "' + pb.getName() + '"');
 
-  // ── Base de datos (postulantes) ──
-  const pc = buscarPestana_('base de datos', null);
-  if (pc) {
-    const porNumero = {};
-    busq.forEach(b => { if (b.numero) porNumero[norm_(b.numero)] = b.id; });
-    const crudo = pc.getDataRange().getValues();
-    const hdrOrig = (crudo.shift() || []).map(h => String(h).trim());
-    const hdr = hdrOrig.map(norm_);
-    const iBusq = hdr.indexOf('busqueda');
-    const deBusqueda = ['busqueda', 'puesto busqueda', 'categoria', 'selector busqueda', 'estado busqueda', 'departamento'];
-    if (iBusq === -1) {
-      resumen.push('Base de datos: no tiene la columna "Búsqueda" (SEL-xxx), no se importó');
-    } else {
-      const iCat = hdr.indexOf('categoria');
-      const cands = crudo.filter(r => r.some(c => c !== '' && c != null)).map(r => {
-        const o = {};
-        hdrOrig.forEach((h, j) => {
-          if (!h || deBusqueda.indexOf(hdr[j]) !== -1) return;
-          const col = hdr[j] === 'id' ? 'id' : h;
-          let v = celdaATexto_(r[j]);
-          if (COLS_FECHA_.indexOf(col) !== -1) v = fechaISO_(v);
-          o[col] = v === '' ? null : v;
-        });
-        const bid = porNumero[norm_(r[iBusq])];
-        o.busqueda_id = bid || null;
-        if (!bid && iCat !== -1 && /chofer|ayudante/i.test(String(r[iCat]))) o.categoria = 'choferes';
-        return o;
-      });
-      const normal = normalizarFilas_(cands.map(c => { const o = {}; Object.keys(c).forEach(k => o[k] = c[k] == null ? '' : String(c[k])); return o; }));
-      let max = 0;
-      normal.forEach(c => { if (typeof c.id === 'number') max = Math.max(max, c.id); });
-      normal.forEach(c => { if (c.id == null) c.id = ++max; });
-      escribirTabla_('candidatos', normal);
-      resumen.push('Postulantes: ' + normal.length + ' importados desde "' + pc.getName() + '"');
-    }
-  } else {
-    resumen.push('Postulantes: no hay pestaña "Base de datos" (se puede usar Importar desde CSV / Excel)');
-  }
+  resumen.push(importarPostulantesDesde_(busq));
   Logger.log(resumen.join('\n'));
   try { SpreadsheetApp.getUi().alert('Importación terminada\n\n' + resumen.join('\n')); } catch (e) { /* ejecutado desde el editor */ }
   return resumen;
+}
+
+// Encabezado (normalizado) de "Base de datos" → columna del portal.
+const MAPA_POSTULANTES_ = {
+  'nombre': 'nombre', 'nombre y apellido': 'nombre', 'apellido y nombre': 'nombre', 'postulante': 'nombre', 'candidato': 'nombre',
+  'apellido': 'apellido', 'dni': 'dni', 'documento': 'dni', 'cuil': 'cuil', 'cuit': 'cuil',
+  'cel': 'celular', 'celular': 'celular', 'telefono': 'celular', 'tel': 'celular', 'whatsapp': 'celular',
+  'domicilio': 'domicilio', 'direccion': 'domicilio', 'localidad': 'localidad',
+  'fecha nacimiento': 'fecha_nacimiento', 'fecha de nacimiento': 'fecha_nacimiento', 'nacimiento': 'fecha_nacimiento',
+  'area': 'area', 'puesto': 'puesto_candidato', 'puesto candidato': 'puesto_candidato', 'puesto postulado': 'puesto_candidato',
+  'estado': 'estado', 'selector': 'selector', 'fecha envio': 'fecha_envio', 'fecha de envio': 'fecha_envio', 'fecha': 'fecha_envio',
+  'fecha entrevista': 'fecha_entrevista', 'fecha rechazo': 'fecha_rechazo',
+  'resultado': 'resultado_chofer', 'resultado chofer': 'resultado_chofer', 'fecha ingreso': 'fecha_ingreso_chofer',
+  'razon social': 'razon_social', 'email': 'email', 'mail': 'email', 'observaciones': 'observaciones', 'notas': 'observaciones',
+};
+const COLS_BUSQUEDA_EN_BASE_ = ['busqueda', 'n busqueda', 'nro busqueda', 'numero busqueda', 'numero', 'sel'];
+const COLS_IGNORAR_EN_BASE_ = ['puesto busqueda', 'selector busqueda', 'estado busqueda', 'departamento'];
+
+function aColumna_(h) {
+  const n = norm_(h);
+  if (MAPA_POSTULANTES_[n]) return MAPA_POSTULANTES_[n];
+  return n.replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || null;
+}
+
+// Importa la pestaña "Base de datos" a candidatos. Se asocia a la búsqueda por la
+// columna Búsqueda/Número (SEL-xxx) o por cualquier celda con SEL-xxx. Los que no
+// tienen búsqueda quedan en Choferes y Ayudantes (salvo que la categoría diga Staff).
+function importarPostulantesDesde_(busq) {
+  const pc = buscarPestana_('base de datos', null);
+  if (!pc) return 'Postulantes: no hay pestaña "Base de datos"';
+  const porNumero = {};
+  (busq || loadTable_('busquedas').rows).forEach(b => { if (b.numero) porNumero[norm_(b.numero)] = b.id; });
+  const crudo = pc.getDataRange().getValues();
+  const hdrOrig = (crudo.shift() || []).map(h => String(h).trim());
+  const hdr = hdrOrig.map(norm_);
+  const iBusq = hdr.findIndex(h => COLS_BUSQUEDA_EN_BASE_.indexOf(h) !== -1);
+  const iCat = hdr.findIndex(h => h === 'categoria');
+  const cols = hdrOrig.map((h, j) => (!h || j === iBusq || j === iCat || COLS_IGNORAR_EN_BASE_.indexOf(hdr[j]) !== -1) ? null : (hdr[j] === 'id' ? 'id' : aColumna_(h)));
+  const filas = crudo.filter(r => r.some(c => c !== '' && c != null)).map(r => {
+    const o = {};
+    cols.forEach((col, j) => {
+      if (!col) return;
+      let v = celdaATexto_(r[j]);
+      if (COLS_FECHA_.indexOf(col) !== -1) v = fechaISO_(v);
+      if (v === '') return;
+      if (o[col] == null || o[col] === '') o[col] = v; else o[col] = o[col] + ' ' + v; // dos columnas iguales (ej. nombre y apellido)
+    });
+    let sel = iBusq !== -1 ? norm_(r[iBusq]) : '';
+    if (!porNumero[sel]) { const c = r.map(celdaATexto_).find(x => /^SEL-\d+$/i.test(x)); sel = c ? norm_(c) : ''; }
+    o.busqueda_id = porNumero[sel] ? String(porNumero[sel]) : '';
+    if (!o.busqueda_id) o.categoria = (iCat !== -1 && /staff/i.test(String(r[iCat]))) ? '' : 'choferes';
+    if (!o.estado) o.estado = 'Enviado';
+    return o;
+  });
+  const normal = normalizarFilas_(filas);
+  let max = 0;
+  normal.forEach(c => { if (typeof c.id === 'number') max = Math.max(max, c.id); else delete c.id; });
+  normal.forEach(c => { if (c.id == null) c.id = ++max; });
+  escribirTabla_('candidatos', normal);
+  const conBusq = normal.filter(c => c.busqueda_id != null).length;
+  return 'Postulantes: ' + normal.length + ' importados desde "' + pc.getName() + '" (' + conBusq + ' asociados a una búsqueda, ' + (normal.length - conBusq) + ' en Choferes y Ayudantes)';
+}
+
+// Para ejecutar desde el editor o el menú: vuelve a importar solo los postulantes.
+function importarPostulantes() {
+  const r = importarPostulantesDesde_(null);
+  Logger.log(r);
+  try { SpreadsheetApp.getUi().alert(r); } catch (e) { /* editor */ }
+  return r;
 }
 
 // Si la tabla del portal está vacía y la planilla tiene la pestaña "Búsquedas",
 // la importa sola al abrir el portal (una vez).
 function autoImportar_() {
   try {
-    if (loadTable_('busquedas').rows.length) return;
-    if (!buscarPestana_('busquedas', 'busquedas')) return;
-    importarDesdePestanas();
+    if (!loadTable_('busquedas').rows.length && buscarPestana_('busquedas', 'busquedas')) {
+      importarDesdePestanas();
+    } else if (!loadTable_('candidatos').rows.length && buscarPestana_('base de datos', null)) {
+      importarPostulantesDesde_(null);
+    }
     invalidate_('busquedas'); invalidate_('candidatos');
   } catch (e) {
     Logger.log('autoImportar_: ' + e.message);
@@ -219,4 +253,12 @@ function diagnosticarDatos() {
   Logger.log(pb ? 'Pestaña con tus datos: "' + pb.getName() + '"' : 'NO encontré la pestaña "Búsquedas" en esta planilla: pegá el link de tu planilla en CONFIG.SPREADSHEET_ID');
   invalidate_('busquedas');
   Logger.log('Búsquedas que ve el portal: ' + loadTable_('busquedas').rows.length);
+  invalidate_('candidatos');
+  Logger.log('Postulantes que ve el portal: ' + loadTable_('candidatos').rows.length);
+  const pc = buscarPestana_('base de datos', null);
+  if (pc) Logger.log('Columnas de "Base de datos": ' + pc.getRange(1, 1, 1, Math.max(1, pc.getLastColumn())).getValues()[0].join(' | '));
+  // Prueba la misma consulta que hace el portal al abrir.
+  const r = JSON.parse(dbQuery('', JSON.stringify({ table: 'busquedas', op: 'select', select: '*, estado_log(*), candidatos(*), psicotecnicos(*), verificaciones(*), archivos(*)', filters: [], order: [{ col: 'id', asc: false }], range: [0, 499] })));
+  Logger.log(r.error ? 'ERROR en la consulta del portal: ' + r.error.message : 'Consulta del portal OK: ' + r.data.length + ' búsquedas, ' + JSON.stringify(r).length + ' caracteres. Primera: ' + JSON.stringify(r.data[0] || {}).slice(0, 300));
+  Logger.log('Versión del código: ' + VERSION_PORTAL);
 }
