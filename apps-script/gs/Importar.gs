@@ -99,6 +99,14 @@ const MAPA_BUSQUEDAS_ = [
 ];
 const COLS_FECHA_ = ['inicio', 'enviado_sector', 'decision_sector', 'ingreso', 'fecha_baja', 'fecha_envio', 'fecha_entrevista', 'fecha_rechazo', 'fecha_nacimiento', 'fecha_ingreso_chofer'];
 
+// "proceso", "En proceso ", "CERRADA" → valores exactos que usa el portal.
+function normEstado_(v) {
+  const n = norm_(v);
+  const mapa = { 'proceso': 'Proceso', 'en proceso': 'Proceso', 'abierta': 'Proceso', 'pausada': 'Pausada', 'en pausa': 'Pausada',
+    'cerrada': 'Cerrada', 'finalizada': 'Finalizada', 'sustituida': 'Sustituida', 'cancelada': 'Cerrada' };
+  return mapa[n] || String(v).trim();
+}
+
 function celdaATexto_(v) {
   if (Object.prototype.toString.call(v) === '[object Date]') return Utilities.formatDate(v, CONFIG.TZ, 'yyyy-MM-dd');
   return v == null ? '' : String(v).trim();
@@ -126,7 +134,8 @@ function leerPestana_(sh) {
 
 function importarDesdePestanas() {
   const resumen = [];
-  const pb = buscarPestana_('busquedas', 'busquedas');
+  let pb = buscarPestana_('busquedas', 'busquedas');
+  if (!pb && necesitaImportar_('busquedas', ['id', 'numero', 'status'])) pb = getSheet_('busquedas'); // datos pegados en la hoja del portal
   if (!pb) throw new Error('No encontré una pestaña llamada "Búsquedas" en la planilla ' + getSS_().getUrl());
 
   // ── Búsquedas ──
@@ -144,6 +153,8 @@ function importarDesdePestanas() {
       o[col] = v === '' ? null : v;
     });
     if (o.sueldo != null && !isNaN(Number(o.sueldo))) o.sueldo = Number(o.sueldo);
+    if (o.status) o.status = normEstado_(o.status);
+    if (o.numero) o.numero = String(o.numero).trim().toUpperCase();
     // id = número de SEL (SEL-376 → 376), así quedan ordenadas igual que antes.
     const n = parseInt(String(o.numero || '').replace(/\D/g, ''), 10);
     if (n && !usados[n]) { o.id = n; usados[n] = 1; maxId = Math.max(maxId, n); }
@@ -233,15 +244,26 @@ function importarPostulantes() {
 // la importa sola al abrir el portal (una vez).
 function autoImportar_() {
   try {
-    if (!loadTable_('busquedas').rows.length && buscarPestana_('busquedas', 'busquedas')) {
-      importarDesdePestanas();
-    } else if (!loadTable_('candidatos').rows.length && buscarPestana_('base de datos', null)) {
-      importarPostulantesDesde_(null);
-    }
+    if (necesitaImportar_('busquedas', ['id', 'numero', 'status'])) importarDesdePestanas();
+    else if (necesitaImportar_('candidatos', ['id', 'nombre']) && buscarPestana_('base de datos', null)) importarPostulantesDesde_(null);
     invalidate_('busquedas'); invalidate_('candidatos');
   } catch (e) {
     Logger.log('autoImportar_: ' + e.message);
   }
+}
+
+// true si la hoja del portal está vacía o tiene encabezados que no son los del
+// portal (por ejemplo, datos pegados a mano con "Número", "Estado", ...).
+function necesitaImportar_(tabla, requeridas) {
+  const t = loadTable_(tabla);
+  if (!t.rows.length) return true;
+  if (requeridas.some(c => t.headers.indexOf(c) === -1)) return true;
+  if (tabla === 'busquedas') {
+    // Ninguna fila con un estado o una fecha que el portal entienda → hay que normalizar.
+    const validos = ['Proceso', 'Pausada', 'Cerrada', 'Finalizada', 'Sustituida'];
+    return !t.rows.some(r => validos.indexOf(r.status) !== -1 || /^\d{4}-\d{2}-\d{2}/.test(String(r.inicio || '')));
+  }
+  return false;
 }
 
 // Diagnóstico: ejecutar desde el editor y mandar captura del registro.
