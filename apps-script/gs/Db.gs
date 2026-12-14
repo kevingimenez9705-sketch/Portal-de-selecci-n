@@ -80,7 +80,7 @@ function encode_(v) {
   return String(v);
 }
 function decode_(v, type) {
-  if (v instanceof Date) {
+  if (Object.prototype.toString.call(v) === '[object Date]') {
     const iso = Utilities.formatDate(v, CONFIG.TZ, "yyyy-MM-dd'T'HH:mm:ss");
     return iso.slice(11) === '00:00:00' ? iso.slice(0, 10) : iso;
   }

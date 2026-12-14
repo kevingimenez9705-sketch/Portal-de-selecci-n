@@ -104,6 +104,7 @@ function onOpen() {
     .addItem('1) Configurar (hojas, carpeta y disparador)', 'setup')
     .addItem('Crear / actualizar usuario', 'menuCrearUsuario')
     .addSeparator()
+    .addItem('Importar desde pestaña Búsquedas / Base de datos', 'importarDesdePestanas')
     .addItem('Importar desde CSV / Excel', 'menuImportarArchivo')
     .addItem('Importar desde Supabase (opcional)', 'importarDesdeSupabase')
     .addItem('Finalizar búsquedas (90 días hábiles) ahora', 'finalizarBusquedas90Dias')
@@ -210,7 +211,7 @@ function encode_(v) {
   return String(v);
 }
 function decode_(v, type) {
-  if (v instanceof Date) {
+  if (Object.prototype.toString.call(v) === '[object Date]') {
     const iso = Utilities.formatDate(v, CONFIG.TZ, "yyyy-MM-dd'T'HH:mm:ss");
     return iso.slice(11) === '00:00:00' ? iso.slice(0, 10) : iso;
   }
@@ -837,6 +838,125 @@ function normalizarFilas_(filas) {
     });
     return o;
   }).filter(o => Object.keys(o).some(k => o[k] !== null));
+}
+
+// ══════════════════════════════════════════════
+//  Importar desde las pestañas de la planilla con formato de informe
+//  ("Búsquedas" = CSV de Informe del portal, "Base de datos" = base de postulantes)
+//  Menú "Portal → Importar desde pestaña Búsquedas / Base de datos".
+// ══════════════════════════════════════════════
+
+function norm_(s) {
+  return String(s == null ? '' : s).normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/\s+/g, ' ').trim();
+}
+
+// Encabezado del informe → columna del portal. Las columnas calculadas
+// (Total Proceso, Candidatos, Reabierta, Alertas...) se recalculan solas y no se importan.
+const MAPA_BUSQUEDAS_ = [
+  ['numero', 'numero'], ['puesto', 'puesto'], ['departamento', 'depto'], ['tipo', 'tipo'],
+  ['selector', 'selector'], ['motivo', 'motivo'], ['nivel', 'nivel'], ['estado', 'status'],
+  ['fecha apertura', 'inicio'], ['enviado al sector', 'enviado_sector'], ['decision del sector', 'decision_sector'],
+  ['fecha ingreso', 'ingreso'], ['ingresado', 'ingreso_nombre'], ['fecha baja', 'fecha_baja'],
+  ['sueldo', 'sueldo'], ['jornada', 'jornada'], ['ubicacion', 'ubicacion'], ['categoria', 'categoria'], ['notas', 'notas'],
+];
+const COLS_FECHA_ = ['inicio', 'enviado_sector', 'decision_sector', 'ingreso', 'fecha_baja', 'fecha_envio', 'fecha_entrevista', 'fecha_rechazo', 'fecha_nacimiento', 'fecha_ingreso_chofer'];
+
+function celdaATexto_(v) {
+  if (Object.prototype.toString.call(v) === '[object Date]') return Utilities.formatDate(v, CONFIG.TZ, 'yyyy-MM-dd');
+  return v == null ? '' : String(v).trim();
+}
+
+// Normaliza fechas escritas como 10/12/2026 → 2026-12-10.
+function fechaISO_(s) {
+  const t = String(s || '').trim();
+  let m = t.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if (m) return m[1] + '-' + ('0' + m[2]).slice(-2) + '-' + ('0' + m[3]).slice(-2);
+  m = t.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2,4})$/);
+  if (m) { const y = m[3].length === 2 ? '20' + m[3] : m[3]; return y + '-' + ('0' + m[2]).slice(-2) + '-' + ('0' + m[1]).slice(-2); }
+  return t;
+}
+
+function buscarPestana_(nombreNormalizado, excluir) {
+  return getSS_().getSheets().find(sh => sh.getName() !== excluir && norm_(sh.getName()) === nombreNormalizado) || null;
+}
+
+function leerPestana_(sh) {
+  const vals = sh.getDataRange().getValues();
+  const headers = (vals.shift() || []).map(norm_);
+  return { headers: headers, filas: vals.filter(r => r.some(c => c !== '' && c != null)) };
+}
+
+function importarDesdePestanas() {
+  const resumen = [];
+  const pb = buscarPestana_('busquedas', 'busquedas');
+  if (!pb) throw new Error('No encontré una pestaña llamada "Búsquedas" en la planilla ' + getSS_().getUrl());
+
+  // ── Búsquedas ──
+  const { headers, filas } = leerPestana_(pb);
+  const idx = {};
+  MAPA_BUSQUEDAS_.forEach(([h, col]) => { const i = headers.indexOf(h); if (i !== -1 && !(col in idx)) idx[col] = i; });
+  if (!('numero' in idx) || !('puesto' in idx)) throw new Error('La pestaña "' + pb.getName() + '" no tiene las columnas Número y Puesto');
+  let maxId = 0;
+  const usados = {};
+  const busq = filas.map(r => {
+    const o = {};
+    Object.keys(idx).forEach(col => {
+      let v = celdaATexto_(r[idx[col]]);
+      if (COLS_FECHA_.indexOf(col) !== -1) v = fechaISO_(v);
+      o[col] = v === '' ? null : v;
+    });
+    if (o.sueldo != null && !isNaN(Number(o.sueldo))) o.sueldo = Number(o.sueldo);
+    // id = número de SEL (SEL-376 → 376), así quedan ordenadas igual que antes.
+    const n = parseInt(String(o.numero || '').replace(/\D/g, ''), 10);
+    if (n && !usados[n]) { o.id = n; usados[n] = 1; maxId = Math.max(maxId, n); }
+    return o;
+  }).filter(o => o.numero || o.puesto);
+  busq.forEach(o => { if (!o.id) { o.id = ++maxId; usados[o.id] = 1; } });
+  escribirTabla_('busquedas', busq);
+  props_().setProperty('SEQ_busquedas', String(maxId));
+  resumen.push('Búsquedas: ' + busq.length + ' importadas desde "' + pb.getName() + '"');
+
+  // ── Base de datos (postulantes) ──
+  const pc = buscarPestana_('base de datos', null);
+  if (pc) {
+    const porNumero = {};
+    busq.forEach(b => { if (b.numero) porNumero[norm_(b.numero)] = b.id; });
+    const crudo = pc.getDataRange().getValues();
+    const hdrOrig = (crudo.shift() || []).map(h => String(h).trim());
+    const hdr = hdrOrig.map(norm_);
+    const iBusq = hdr.indexOf('busqueda');
+    const deBusqueda = ['busqueda', 'puesto busqueda', 'categoria', 'selector busqueda', 'estado busqueda', 'departamento'];
+    if (iBusq === -1) {
+      resumen.push('Base de datos: no tiene la columna "Búsqueda" (SEL-xxx), no se importó');
+    } else {
+      const iCat = hdr.indexOf('categoria');
+      const cands = crudo.filter(r => r.some(c => c !== '' && c != null)).map(r => {
+        const o = {};
+        hdrOrig.forEach((h, j) => {
+          if (!h || deBusqueda.indexOf(hdr[j]) !== -1) return;
+          const col = hdr[j] === 'id' ? 'id' : h;
+          let v = celdaATexto_(r[j]);
+          if (COLS_FECHA_.indexOf(col) !== -1) v = fechaISO_(v);
+          o[col] = v === '' ? null : v;
+        });
+        const bid = porNumero[norm_(r[iBusq])];
+        o.busqueda_id = bid || null;
+        if (!bid && iCat !== -1 && /chofer|ayudante/i.test(String(r[iCat]))) o.categoria = 'choferes';
+        return o;
+      });
+      const normal = normalizarFilas_(cands.map(c => { const o = {}; Object.keys(c).forEach(k => o[k] = c[k] == null ? '' : String(c[k])); return o; }));
+      let max = 0;
+      normal.forEach(c => { if (typeof c.id === 'number') max = Math.max(max, c.id); });
+      normal.forEach(c => { if (c.id == null) c.id = ++max; });
+      escribirTabla_('candidatos', normal);
+      resumen.push('Postulantes: ' + normal.length + ' importados desde "' + pc.getName() + '"');
+    }
+  } else {
+    resumen.push('Postulantes: no hay pestaña "Base de datos" (se puede usar Importar desde CSV / Excel)');
+  }
+  Logger.log(resumen.join('\n'));
+  try { SpreadsheetApp.getUi().alert('Importación terminada\n\n' + resumen.join('\n')); } catch (e) { /* ejecutado desde el editor */ }
+  return resumen;
 }
 
 // ══════════════════════════════════════════════

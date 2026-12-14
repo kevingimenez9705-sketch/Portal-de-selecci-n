@@ -25,6 +25,7 @@ function onOpen() {
     .addItem('1) Configurar (hojas, carpeta y disparador)', 'setup')
     .addItem('Crear / actualizar usuario', 'menuCrearUsuario')
     .addSeparator()
+    .addItem('Importar desde pestaña Búsquedas / Base de datos', 'importarDesdePestanas')
     .addItem('Importar desde CSV / Excel', 'menuImportarArchivo')
     .addItem('Importar desde Supabase (opcional)', 'importarDesdeSupabase')
     .addItem('Finalizar búsquedas (90 días hábiles) ahora', 'finalizarBusquedas90Dias')
