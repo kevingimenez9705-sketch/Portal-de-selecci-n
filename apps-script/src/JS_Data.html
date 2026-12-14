@@ -1,0 +1,30 @@
+<script>
+// ══════════════════════════════════════════════
+//  DATA.JS — configuración y datos de referencia
+//  (conexión a Supabase + listas/constantes fijas que usan core.js/render.js/etc.)
+// ══════════════════════════════════════════════
+// Apps Script: el cliente "sb" habla con Db.gs (Google Sheets) vía google.script.run.
+const sb = window.gsClient;
+
+const SELECTORES = ['Silvina','Romina','Claudia','Soledad','Juan Pablo','Angel','Noelia','Milagros'];
+// Mismo color que la tarjeta de cada uno en la landing ("Nuestro equipo"), para que
+// los chips de filtro se distingan del fondo y entre sí de un vistazo. Angel no tiene
+// tarjeta en la landing, así que tiene un color propio elegido acá.
+const SELECTOR_COLORS = {
+    'Silvina':     '#6a4c93',
+    'Romina':      '#9b2226', // var(--red)
+    'Claudia':     '#ca6702', // var(--orange)
+    'Soledad':     '#2b4c86', // var(--accent)
+    'Juan Pablo':  '#b5a300', // var(--yellow)
+    'Angel':       '#be185d',
+    'Noelia':      '#005f73', // var(--blue)
+    'Milagros':    '#2d6a4f', // var(--green)
+};
+const DEMORA_LIMITE = { 'Gerente/Director': 45, 'Jefe/Encargado': 30, 'Otros': 15 };
+const ALERTA_SECTOR_LIMITE_HD = 3; // 72hs hábiles sin respuesta del sector desde "Enviado al sector"
+const VERIF_EN_CURSO = ['Pendiente','En proceso'];
+const HERRAMIENTAS = ['PC', 'Celular', 'Notebook', 'Línea de teléfono'];
+const FICHA_SIMPLE_OPTS = ['Pendiente', 'OK', 'Observado', 'No Apto'];
+const FICHA_PSICO_OPTS  = ['Pendiente', 'Apto', 'Apto con observaciones', 'Apto con reservas', 'No Apto'];
+
+</script>
