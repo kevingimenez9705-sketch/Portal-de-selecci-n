@@ -12,6 +12,7 @@ function motivoClass(m) {
     if (m === 'Expansión') return 'motivo-expansion';
     if (m === 'Rotación') return 'motivo-rotacion';
     if (m === 'SOV') return 'motivo-sov';
+    if (m === 'Temporal') return 'motivo-temporal';
     return 'motivo-pdf';
 }
 function psicoClass(r) {
